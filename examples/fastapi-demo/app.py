@@ -1,0 +1,150 @@
+"""Out-of-the-box FastAPI demo for site-copilot supporting COPILOT_BRIDGE=mock|openai|pi."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SERVER_PKG_DIR = REPO_ROOT / "packages" / "server-py"
+WIDGET_DIR = REPO_ROOT / "packages" / "widget"
+DEMO_DIR = Path(__file__).resolve().parent
+SKILLS_DIR = DEMO_DIR / "skills"
+STATIC_DIR = DEMO_DIR / "static"
+
+if str(SERVER_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_PKG_DIR))
+
+from site_copilot import (  # noqa: E402
+    MemoryConversationStore,
+    Principal,
+    Router,
+    ToolBridge,
+    ToolCallContext,
+    load_skills_dir,
+    mount_site_copilot,
+)
+from site_copilot.bridges import (  # noqa: E402
+    AgentBridge,
+    MockAgentBridge,
+    OpenAICompatibleBridge,
+    PiRpcBridge,
+)
+
+
+def create_bridge_from_env() -> AgentBridge:
+    mode = os.environ.get("COPILOT_BRIDGE", "mock").strip().lower()
+    if mode == "openai":
+        return OpenAICompatibleBridge(
+            api_key=os.environ.get("OPENAI_API_KEY", ""),
+            base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+        )
+    if mode == "pi":
+        pi_cmd = os.environ.get("PI_COMMAND", "pi").strip()
+        return PiRpcBridge(
+            command=pi_cmd.split(),
+            provider=os.environ.get("PI_PROVIDER", "site-pi"),
+            model=os.environ.get("PI_MODEL", "default"),
+            api_key=os.environ.get("PI_API_KEY", ""),
+            base_url=os.environ.get("PI_BASE_URL", ""),
+            offline=os.environ.get("PI_OFFLINE", "1") != "0",
+        )
+    return MockAgentBridge()
+
+
+def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
+    app = FastAPI(title="site-copilot Demo")
+
+    feedback_items: list[dict[str, Any]] = [
+        {
+            "id": "fb-1001",
+            "category": "suggestion",
+            "message": "Add CSV export button on the Orders page.",
+            "route": "#/orders",
+            "author": "demo-user",
+            "created_at": time.time() - 3600,
+        }
+    ]
+
+    route_metrics: dict[str, dict[str, Any]] = {
+        "/": {"route": "/", "active_users": 128, "open_tasks": 7, "health": "healthy"},
+        "/orders": {"route": "/orders", "total_orders": 42, "pending_shipment": 5, "avg_value_usd": 84.5},
+        "/settings": {"route": "/settings", "notifications_enabled": True, "digest": "daily", "theme": "auto"},
+    }
+
+    skills = load_skills_dir(SKILLS_DIR)
+    router = Router(skills)
+    tool_bridge = ToolBridge()
+
+    specs_by_name = {tool.name: tool for skill in skills for tool in skill.tools}
+
+    def handle_get_page_metrics(args: dict[str, Any], _ctx: ToolCallContext) -> dict[str, Any]:
+        raw_route = str(args.get("route") or "/").strip()
+        norm = raw_route[1:] if raw_route.startswith("#/") else raw_route
+        norm = norm.split("?", 1)[0] or "/"
+        metrics = route_metrics.get(norm, {"route": norm, "status": "ok", "items_visible": 3})
+        return {**metrics, "feedback_count": len(feedback_items)}
+
+    def handle_submit_feedback(args: dict[str, Any], ctx: ToolCallContext) -> dict[str, Any]:
+        entry = {
+            "id": f"fb-{1001 + len(feedback_items)}",
+            "category": args["category"],
+            "message": args["message"],
+            "route": args.get("route") or "/",
+            "author": ctx.principal.id,
+            "created_at": time.time(),
+        }
+        feedback_items.append(entry)
+        return {"saved": True, "entry": entry, "total_feedback": len(feedback_items)}
+
+    tool_bridge.register(specs_by_name["get_page_metrics"], handle_get_page_metrics)
+    tool_bridge.register(specs_by_name["submit_feedback"], handle_submit_feedback)
+
+    def resolve_demo_principal(request: Request) -> Principal:
+        # Demo helper: server decides roles/scopes; optional header simulates role switching in tests/demo.
+        role = request.headers.get("x-demo-role", "member").strip().lower()
+        if role == "viewer":
+            return Principal(id="demo-viewer", roles=("viewer",), scopes=frozenset({"site:read"}))
+        return Principal(
+            id="demo-user",
+            roles=("member",),
+            scopes=frozenset({"site:read", "feedback:write"}),
+        )
+
+    active_bridge = bridge or create_bridge_from_env()
+    mount_site_copilot(
+        app,
+        prefix="/api/copilot",
+        bridge=active_bridge,
+        router=router,
+        tool_bridge=tool_bridge,
+        store=MemoryConversationStore(),
+        principal_resolver=resolve_demo_principal,
+        enable_trace=True,
+        title="Demo Copilot",
+    )
+
+    @app.get("/api/demo/feedback")
+    async def list_feedback() -> dict[str, Any]:
+        return {"items": list(reversed(feedback_items))}
+
+    app.mount("/widget", StaticFiles(directory=str(WIDGET_DIR)), name="widget")
+
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    app.state.feedback_items = feedback_items
+    app.state.bridge = active_bridge
+    app.state.tool_bridge = tool_bridge
+    return app
+
+
+app = create_demo_app()

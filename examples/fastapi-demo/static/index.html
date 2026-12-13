@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>site-copilot Demo Workspace</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #10121b;
+      --surface: #191c28;
+      --card: #222636;
+      --border: #32374a;
+      --text: #e6e9f2;
+      --muted: #9da6bc;
+      --accent: #b6abe8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 24px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 700; letter-spacing: 0.3px; }
+    nav { display: flex; gap: 10px; }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      font-size: 13px;
+    }
+    nav a.active, nav a:hover {
+      color: var(--text);
+      background: var(--card);
+      border-color: var(--border);
+    }
+    main {
+      max-width: 960px;
+      width: 100%;
+      margin: 24px auto;
+      padding: 0 20px 80px;
+      display: grid;
+      gap: 18px;
+    }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .panel h1, .panel h2 { margin: 0 0 10px; }
+    .muted { color: var(--muted); font-size: 14px; line-height: 1.6; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .stat {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .stat strong { display: block; font-size: 20px; margin-top: 4px; color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .feedback-list { display: grid; gap: 8px; margin-top: 10px; }
+    .feedback-item {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+    }
+    .secret-box { margin-top: 12px; display: flex; gap: 8px; align-items: center; }
+    input {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Acme Workspace · site-copilot Demo</div>
+    <nav id="nav">
+      <a href="#/" data-route="#/">Home</a>
+      <a href="#/orders" data-route="#/orders">Orders</a>
+      <a href="#/settings" data-route="#/settings">Settings</a>
+    </nav>
+  </header>
+
+  <main id="app-main" data-page-id="home"></main>
+
+  <!-- 5-line site-copilot embed -->
+  <script type="module" src="/widget/site-copilot.js"></script>
+  <site-copilot
+    endpoint="/api/copilot"
+    context-root="#app-main"
+    trigger="floating"
+    theme="auto"
+  ></site-copilot>
+
+  <script type="module">
+    const main = document.getElementById("app-main");
+    const navLinks = [...document.querySelectorAll("#nav a")];
+
+    async function loadFeedback() {
+      const res = await fetch("/api/demo/feedback");
+      const data = await res.json();
+      return data.items || [];
+    }
+
+    async function render() {
+      const hash = location.hash && location.hash.startsWith("#/") ? location.hash : "#/";
+      navLinks.forEach((a) => a.classList.toggle("active", a.dataset.route === hash));
+
+      const feedback = await loadFeedback();
+      const feedbackHtml = feedback
+        .map(
+          (item) =>
+            `<div class="feedback-item"><strong>[${item.category}]</strong> ${item.message} <span class="muted">(${item.route})</span></div>`
+        )
+        .join("");
+
+      if (hash === "#/orders") {
+        main.dataset.pageId = "orders";
+        main.dataset.section = "commerce";
+        main.innerHTML = `
+          <section class="panel">
+            <h1>Orders Overview</h1>
+            <p class="muted">Track fulfillment progress, pending shipments, and recent customer orders.</p>
+            <div class="grid">
+              <div class="stat"><span class="muted">Total Orders</span><strong>42</strong></div>
+              <div class="stat"><span class="muted">Pending Shipment</span><strong>5</strong></div>
+              <div class="stat"><span class="muted">Avg Order Value</span><strong>$84.50</strong></div>
+            </div>
+            <table>
+              <thead><tr><th>Order ID</th><th>Customer</th><th>Status</th><th>Total</th></tr></thead>
+              <tbody>
+                <tr><td>#ORD-2041</td><td>Northwind Co.</td><td>Shipped</td><td>$129.00</td></tr>
+                <tr><td>#ORD-2042</td><td>Contoso Studio</td><td>Pending</td><td>$74.00</td></tr>
+                <tr><td>#ORD-2043</td><td>Fabrikam Labs</td><td>Processing</td><td>$50.50</td></tr>
+              </tbody>
+            </table>
+          </section>
+          <section class="panel">
+            <h2>Saved Feedback (${feedback.length})</h2>
+            <div class="feedback-list">${feedbackHtml}</div>
+          </section>
+        `;
+      } else if (hash === "#/settings") {
+        main.dataset.pageId = "settings";
+        main.dataset.section = "preferences";
+        main.innerHTML = `
+          <section class="panel">
+            <h1>Workspace Settings</h1>
+            <p class="muted">Manage notifications, digest frequency, and widget theme. Sensitive inputs below are automatically excluded by collector.js.</p>
+            <div class="secret-box">
+              <label for="demo-secret">Sample Password Field (auto-redacted):</label>
+              <input id="demo-secret" type="password" value="do-not-collect-me" />
+            </div>
+          </section>
+          <section class="panel">
+            <h2>Saved Feedback (${feedback.length})</h2>
+            <div class="feedback-list">${feedbackHtml}</div>
+          </section>
+        `;
+      } else {
+        main.dataset.pageId = "home";
+        main.dataset.section = "overview";
+        main.innerHTML = `
+          <section class="panel">
+            <h1>Workspace Home</h1>
+            <p class="muted">Switch between Home, Orders, and Settings to see the floating copilot automatically track page context. Try read-only metrics, write confirmation feedback, guidance, or general Q&amp;A.</p>
+            <div class="grid">
+              <div class="stat"><span class="muted">Active Users</span><strong>128</strong></div>
+              <div class="stat"><span class="muted">Open Tasks</span><strong>7</strong></div>
+              <div class="stat"><span class="muted">System Status</span><strong>Healthy</strong></div>
+            </div>
+          </section>
+          <section class="panel">
+            <h2>Saved Feedback (${feedback.length})</h2>
+            <div class="feedback-list">${feedbackHtml}</div>
+          </section>
+        `;
+      }
+    }
+
+    window.addEventListener("hashchange", render);
+    // Refresh feedback list when copilot finishes a confirmed write action
+    const copilot = document.querySelector("site-copilot");
+    copilot.host = {
+      navigate: (route) => {
+        if (route.startsWith("#/")) location.hash = route;
+      },
+      onEvent: ({ event, data }) => {
+        if (event === "done" && data?.stop_reason === "confirmed") {
+          void render();
+        }
+      },
+    };
+    void render();
+  </script>
+</body>
+</html>

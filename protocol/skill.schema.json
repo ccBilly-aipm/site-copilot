@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://site-copilot.dev/schemas/skill.v1.json",
+  "title": "SkillDescriptor v1",
+  "description": "Declarative site skill parsed from SKILL.md front matter and body.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "description", "match", "tools"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "required_scopes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 80 },
+      "default": []
+    },
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["routes", "intents"],
+      "properties": {
+        "routes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "intents": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+        }
+      }
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "description", "risk", "confirmation"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "risk": {
+            "type": "string",
+            "enum": ["read", "write", "sensitive"]
+          },
+          "confirmation": {
+            "type": "string",
+            "enum": ["none", "required"]
+          },
+          "required_scopes": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "default": []
+          },
+          "parameters": {
+            "type": "object",
+            "description": "JSON Schema describing the tool arguments."
+          }
+        }
+      }
+    },
+    "guide": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string", "maxLength": 120 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "steps": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 300 }
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "route"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "route": { "type": "string", "pattern": "^(/|#/)" }
+            }
+          }
+        }
+      }
+    },
+    "instructions": {
+      "type": "string",
+      "description": "Markdown body loaded from SKILL.md."
+    }
+  }
+}

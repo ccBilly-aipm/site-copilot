@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://site-copilot.dev/schemas/page-context.v1.json",
+  "title": "PageContext v1",
+  "description": "Untrusted client-side page snapshot sent with a copilot request. Authorization roles and scopes MUST NEVER be accepted from the client.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "route"],
+  "properties": {
+    "version": {
+      "const": "1",
+      "description": "Protocol version identifier."
+    },
+    "route": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(/|#/)",
+      "description": "Current in-site route path or hash route (e.g. '/orders' or '#/settings')."
+    },
+    "pageId": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[a-zA-Z0-9._:/-]*$",
+      "description": "Optional stable logical page identifier."
+    },
+    "title": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "Human-readable title of the current view."
+    },
+    "text": {
+      "type": "string",
+      "maxLength": 8000,
+      "description": "Sanitized visible page text excerpt, treated strictly as untrusted data."
+    },
+    "hints": {
+      "type": "object",
+      "maxProperties": 24,
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "maxLength": 256 },
+          { "type": "number" },
+          { "type": "boolean" },
+          { "type": "null" },
+          {
+            "type": "array",
+            "maxItems": 20,
+            "items": { "type": "string", "maxLength": 128 }
+          }
+        ]
+      },
+      "description": "Optional lightweight non-sensitive view hints (selected tab, item count, filter state)."
+    }
+  }
+}

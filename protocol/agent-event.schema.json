@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://site-copilot.dev/schemas/agent-event.v1.json",
+  "title": "AgentEvent v1",
+  "description": "Unified Server-Sent Events (SSE) contract emitted from the copilot server to the browser widget.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "meta" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["conversation_id", "turn_id"],
+          "properties": {
+            "conversation_id": { "type": "string", "minLength": 1 },
+            "turn_id": { "type": "string", "minLength": 1 },
+            "route_decision": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "matched_skills", "allowed_tools"],
+              "properties": {
+                "state": { "type": "string", "enum": ["execute", "ask", "guide", "general"] },
+                "matched_skills": { "type": "array", "items": { "type": "string" } },
+                "allowed_tools": { "type": "array", "items": { "type": "string" } },
+                "reason": { "type": "string" }
+              }
+            },
+            "trace": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["trace_id", "bridge", "route_state"],
+              "properties": {
+                "trace_id": { "type": "string" },
+                "bridge": { "type": "string" },
+                "route_state": { "type": "string", "enum": ["execute", "ask", "guide", "general"] },
+                "matched_skills": { "type": "array", "items": { "type": "string" } },
+                "exposed_tools": { "type": "array", "items": { "type": "string" } },
+                "pruned_tool_count": { "type": "integer", "minimum": 0 },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["stage", "detail"],
+                    "properties": {
+                      "stage": { "type": "string" },
+                      "detail": { "type": "string" },
+                      "duration_ms": { "type": "number", "minimum": 0 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "delta" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "tool" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "status"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "label": { "type": "string" },
+            "status": {
+              "type": "string",
+              "enum": ["running", "done", "error", "stopped", "awaiting_confirmation"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "ui" },
+        "data": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "token", "tool", "title", "summary", "risk"],
+              "properties": {
+                "type": { "const": "confirm" },
+                "token": { "type": "string", "minLength": 16 },
+                "tool": { "type": "string", "minLength": 1 },
+                "title": { "type": "string", "minLength": 1 },
+                "summary": { "type": "string" },
+                "arguments": { "type": "object" },
+                "risk": { "type": "string", "enum": ["write", "sensitive"] },
+                "expires_at": { "type": "number" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "question", "options"],
+              "properties": {
+                "type": { "const": "ask" },
+                "question": { "type": "string", "minLength": 1 },
+                "multiple": { "type": "boolean", "default": false },
+                "allow_other": { "type": "boolean", "default": true },
+                "options": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label"],
+                    "properties": {
+                      "label": { "type": "string", "minLength": 1 },
+                      "description": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "label", "route"],
+              "properties": {
+                "type": { "const": "link" },
+                "label": { "type": "string", "minLength": 1 },
+                "route": { "type": "string", "pattern": "^(/|#/)" }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["type", "title", "summary"],
+              "properties": {
+                "type": { "const": "guide" },
+                "title": { "type": "string", "minLength": 1 },
+                "summary": { "type": "string" },
+                "steps": { "type": "array", "items": { "type": "string" } },
+                "links": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label", "route"],
+                    "properties": {
+                      "label": { "type": "string", "minLength": 1 },
+                      "route": { "type": "string", "pattern": "^(/|#/)" }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "status" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "stopped" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reason": { "type": "string" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "done" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string" },
+            "model": { "type": "string" },
+            "provider": { "type": "string" },
+            "thinking": { "type": "string" },
+            "stop_reason": { "type": "string" },
+            "trace": { "type": "object" }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "data"],
+      "properties": {
+        "event": { "const": "error" },
+        "data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  ]
+}
