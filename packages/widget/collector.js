@@ -1,4 +1,5 @@
 // Default PageContext v1 collector with sensitive form, hidden CSS, contenteditable, and URL query redaction.
+import { isSafeInSiteRoute, isValidHintKey, isValidPageId } from "./markdown.js";
 
 const SENSITIVE_ATTR_PATTERN = /(pass(word|wd)?|secret|token|api[_-]?key|cvv|cvc|ssn|credit|card)/i;
 const SENSITIVE_QUERY_KEY_PATTERN =
@@ -203,6 +204,44 @@ export function extractSafeText(root, maxLength = DEFAULT_MAX_TEXT) {
   return chunks.join(" ").replace(/\s+/g, " ").trim().slice(0, maxLength);
 }
 
+export function sanitizeHints(rawHints) {
+  if (!rawHints || typeof rawHints !== "object" || Array.isArray(rawHints)) return {};
+  const clean = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(rawHints)) {
+    if (count >= 24) break;
+    if (!isValidHintKey(k)) continue;
+    if (typeof v === "string") {
+      if (Array.from(v).length > 256) continue;
+      clean[k] = v;
+      count++;
+    } else if (typeof v === "boolean" || v === null || (typeof v === "number" && Number.isFinite(v))) {
+      clean[k] = v;
+      count++;
+    } else if (
+      Array.isArray(v) &&
+      v.length <= 20 &&
+      v.every((item) => typeof item === "string" && Array.from(item).length <= 128)
+    ) {
+      clean[k] = [...v];
+      count++;
+    }
+  }
+  return clean;
+}
+
+export function sanitizePageContext(custom) {
+  if (!custom || typeof custom !== "object") {
+    return { version: "1", route: "/", pageId: "", title: "", text: "", hints: {} };
+  }
+  const route = isSafeInSiteRoute(custom.route) ? custom.route : "/";
+  const pageId = isValidPageId(custom.pageId) ? custom.pageId : "";
+  const title = typeof custom.title === "string" ? Array.from(custom.title).slice(0, 200).join("") : "";
+  const text = typeof custom.text === "string" ? Array.from(custom.text).slice(0, 8000).join("") : "";
+  const hints = sanitizeHints(custom.hints);
+  return { version: "1", route, pageId, title, text, hints };
+}
+
 export function collectPageContext(options = {}) {
   const doc = options.document || globalThis.document;
   const loc = options.location || globalThis.location;
@@ -216,18 +255,32 @@ export function collectPageContext(options = {}) {
     doc?.body ||
     null;
 
+  // Check root and all ancestors BEFORE reading title, text, or metadata attributes (data-page-id, data-section).
+  if (root && isInsideIgnoredOrHidden(root, null)) {
+    return {
+      version: "1",
+      route,
+      pageId: "",
+      title: "",
+      text: "",
+      hints: {},
+    };
+  }
+
   const heading = findSafeHeadingText(root, doc);
   const title = (heading || String(doc?.title || "").trim() || route).slice(0, DEFAULT_MAX_TITLE);
-  const pageId =
+  const bodyAllowed = doc?.body && !isInsideIgnoredOrHidden(doc.body, null);
+  const rawPageId =
     root?.getAttribute?.("data-page-id") ||
-    doc?.body?.getAttribute?.("data-page-id") ||
+    (bodyAllowed ? doc.body.getAttribute?.("data-page-id") : "") ||
     route.replace(/^#/, "").split("?", 1)[0].replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 128) ||
     "home";
+  const pageId = isValidPageId(rawPageId) ? rawPageId : "";
   const text = extractSafeText(root, maxLength);
 
-  const hints = {};
+  const rawHints = {};
   const section = root?.getAttribute?.("data-section");
-  if (section) hints.section = section.slice(0, 128);
+  if (section) rawHints.section = section.slice(0, 128);
 
   return {
     version: "1",
@@ -235,6 +288,6 @@ export function collectPageContext(options = {}) {
     pageId,
     title,
     text,
-    hints,
+    hints: sanitizeHints(rawHints),
   };
 }

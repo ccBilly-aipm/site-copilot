@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { collectPageContext, extractSafeText, normalizeRoute } from "../packages/widget/collector.js";
-import { copyText, isSafeInSiteRoute, parseSafeHttpUrl, renderMarkdown } from "../packages/widget/markdown.js";
+import { collectPageContext, extractSafeText, normalizeRoute, sanitizePageContext } from "../packages/widget/collector.js";
+import { copyText, isSafeInSiteRoute, isValidHintKey, isValidPageId, parseSafeHttpUrl, renderMarkdown } from "../packages/widget/markdown.js";
 import { createSSEParser } from "../packages/widget/sse.js";
 
 function createFakeDocument() {
@@ -343,6 +343,9 @@ test("markdown.js isSafeInSiteRoute matches Python & JSON Schema across all 16 b
     "/orders ",
     "/orders\n",
     "/orders\x00",
+    "/orders\ufeff",
+    "/orders\u0085",
+    "/orders\x9f",
     "/" + "a".repeat(512), // 513 chars
     "//evil.example",
     "/\\evil.example",
@@ -364,4 +367,113 @@ test("site-copilot.js confirmation handler rejects stop_reason mismatch (approve
   const src = fs.readFileSync(new URL("../packages/widget/site-copilot.js", import.meta.url), "utf8");
   assert.ok(src.includes('const expectedStopReason = approve ? "confirmed" : "cancelled"'));
   assert.ok(src.includes("doneStopReason !== expectedStopReason"));
+});
+
+
+test("collector.js suppresses pageId, title, text, and hints when root or ancestor is ignored or hidden (P2 metadata)", () => {
+  const cases = [
+    { name: "data-copilot-ignore", setup: (el) => el.setAttribute("data-copilot-ignore", "true") },
+    { name: "content-visibility:hidden", setup: (el) => el.setAttribute("style", "content-visibility: hidden") },
+    { name: "opacity:0", setup: (el) => el.setAttribute("style", "opacity: 0") },
+  ];
+
+  for (const tc of cases) {
+    const doc = createFakeDocument();
+    const wrapper = doc.createElement("div");
+    tc.setup(wrapper);
+
+    const main = doc.createElement("main");
+    main.setAttribute("data-page-id", "secret-page-id");
+    main.setAttribute("data-section", "secret-section");
+    const h1 = doc.createElement("h1");
+    h1.textContent = "Secret Heading";
+    const p = doc.createElement("p");
+    p.textContent = "Secret Body";
+    main.append(h1, p);
+    wrapper.append(main);
+
+    const fakeDoc = {
+      title: "Doc Title",
+      body: wrapper,
+      querySelector(sel) {
+        if (sel === "main") return main;
+        return main.querySelector(sel);
+      },
+      querySelectorAll(sel) {
+        return main.querySelectorAll(sel);
+      },
+    };
+
+    const ctx = collectPageContext({
+      document: fakeDoc,
+      location: { pathname: "/", search: "", hash: "#/orders" },
+      contextRoot: "main",
+    });
+
+    assert.equal(ctx.title, "", `${tc.name} leaked title`);
+    assert.equal(ctx.text, "", `${tc.name} leaked text`);
+    assert.equal(ctx.pageId, "", `${tc.name} leaked pageId`);
+    assert.deepEqual(ctx.hints, {}, `${tc.name} leaked hints/data-section`);
+  }
+});
+
+test("collector.js excludes demo .feedback-list marked data-copilot-ignore while keeping page content (P1-02)", () => {
+  const doc = createFakeDocument();
+  const main = doc.createElement("main");
+  main.setAttribute("data-page-id", "orders");
+  const h1 = doc.createElement("h1");
+  h1.textContent = "Orders Overview";
+  const stat = doc.createElement("p");
+  stat.textContent = "Total Orders 42";
+
+  const feedbackList = doc.createElement("div");
+  feedbackList.className = "feedback-list";
+  feedbackList.setAttribute("data-copilot-ignore", "true");
+  const fbItem = doc.createElement("div");
+  fbItem.textContent = "SHARED_FEEDBACK_MARKER_SHOULD_NOT_FORWARD";
+  feedbackList.append(fbItem);
+
+  main.append(h1, stat, feedbackList);
+  const fakeDoc = {
+    title: "Demo",
+    body: main,
+    querySelector(sel) {
+      return sel === "main" ? main : main.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return main.querySelectorAll(sel);
+    },
+  };
+
+  const ctx = collectPageContext({
+    document: fakeDoc,
+    location: { pathname: "/", search: "", hash: "#/orders" },
+    contextRoot: "main",
+  });
+  assert.ok(ctx.text.includes("Total Orders 42"));
+  assert.ok(!ctx.text.includes("SHARED_FEEDBACK_MARKER_SHOULD_NOT_FORWARD"));
+});
+
+test("sanitizePageContext enforces server/schema rules on custom host.getContext() pageId and hints (P3)", () => {
+  assert.equal(isValidPageId("orders-1"), true);
+  assert.equal(isValidPageId("orders\n"), false);
+  assert.equal(isValidPageId("orders 1"), false);
+  assert.equal(isValidHintKey("k".repeat(64)), true);
+  assert.equal(isValidHintKey("k".repeat(65)), false);
+  assert.equal(isValidHintKey(""), false);
+
+  const sanitized = sanitizePageContext({
+    route: "/orders\ufeff",
+    pageId: "orders\n",
+    title: "Orders",
+    text: "Hello",
+    hints: {
+      ["k".repeat(65)]: "drop-me",
+      ["k".repeat(64)]: "keep-me",
+      "": "drop-empty",
+    },
+  });
+  assert.equal(sanitized.route, "/");
+  assert.equal(sanitized.pageId, "");
+  assert.deepEqual(sanitized.hints, { ["k".repeat(64)]: "keep-me" });
 });

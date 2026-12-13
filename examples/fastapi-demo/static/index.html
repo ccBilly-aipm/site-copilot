@@ -166,6 +166,7 @@
 
       const list = document.createElement("div");
       list.className = "feedback-list";
+      list.setAttribute("data-copilot-ignore", "true");
 
       for (const item of feedback) {
         const row = document.createElement("div");

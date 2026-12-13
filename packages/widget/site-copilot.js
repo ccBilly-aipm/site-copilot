@@ -1,5 +1,5 @@
 // <site-copilot> zero-dependency Shadow DOM Web Component (Layer 1).
-import { collectPageContext } from "./collector.js";
+import { collectPageContext, sanitizePageContext } from "./collector.js";
 import { copyText, isSafeInSiteRoute, renderMarkdown } from "./markdown.js";
 import { createSSEParser } from "./sse.js";
 import { WIDGET_STYLES } from "./styles.js";
@@ -512,14 +512,7 @@ export class SiteCopilotElement extends HTMLElement {
     if (typeof this._hostAdapter?.getContext === "function") {
       const custom = this._hostAdapter.getContext();
       if (custom && typeof custom === "object") {
-        return {
-          version: "1",
-          route: typeof custom.route === "string" && custom.route ? custom.route : "/",
-          pageId: typeof custom.pageId === "string" ? custom.pageId : "",
-          title: typeof custom.title === "string" ? custom.title : "",
-          text: typeof custom.text === "string" ? custom.text.slice(0, 8000) : "",
-          hints: custom.hints && typeof custom.hints === "object" ? custom.hints : {},
-        };
+        return sanitizePageContext(custom);
       }
     }
     return collectPageContext({ contextRoot: this.contextRoot });

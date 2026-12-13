@@ -12,7 +12,7 @@ ConfirmationMode = Literal["none", "required"]
 _ALLOWED_PAGE_KEYS = frozenset({"version", "route", "pageId", "title", "text", "hints"})
 _PAGE_ID_RE = re.compile(r"\A[a-zA-Z0-9._:/-]*\Z")
 SAFE_IN_SITE_ROUTE_RE = re.compile(
-    r"\A(/|#/)(?:[^\s/\\\x00-\x1f\x7f](?:[^\\\x00-\x1f\x7f]*[^\s\\\x00-\x1f\x7f])?)?\Z"
+    r"\A(/|#/)(?:[^\s/\\\x00-\x1f\x7f-\x9f\ufeff](?:[^\\\x00-\x1f\x7f-\x9f\ufeff]*[^\s\\\x00-\x1f\x7f-\x9f\ufeff])?)?\Z"
 )
 
 

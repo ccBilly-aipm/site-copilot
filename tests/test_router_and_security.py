@@ -370,10 +370,11 @@ def test_demo_app_xss_safe_template_favicon_cookie_and_cookieless_isolation() ->
     assert fav.status_code == 200
     assert "svg" in fav.headers["content-type"]
 
-    # Index HTML never uses innerHTML for dynamic feedback rendering
+    # Index HTML never uses innerHTML for dynamic feedback rendering, and marks .feedback-list data-copilot-ignore
     html = c1.get("/").text
     assert "innerHTML" not in html
     assert "textContent" in html
+    assert 'list.setAttribute("data-copilot-ignore", "true")' in html
 
     # Distinct anonymous browser contexts receive distinct demo_sid cookies and isolated conversations
     c2.get("/")

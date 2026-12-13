@@ -14,7 +14,8 @@ export function parseSafeHttpUrl(raw) {
 }
 
 const SAFE_IN_SITE_ROUTE_RE =
-  /^(\/|#\/)(?:[^\s/\\\x00-\x1f\x7f](?:[^\\\x00-\x1f\x7f]*[^\s\\\x00-\x1f\x7f])?)?$/;
+  /^(\/|#\/)(?:[^\s/\\\x00-\x1f\x7f-\x9f\ufeff](?:[^\\\x00-\x1f\x7f-\x9f\ufeff]*[^\s\\\x00-\x1f\x7f-\x9f\ufeff])?)?$/;
+const SAFE_PAGE_ID_RE = /^[a-zA-Z0-9._:/-]*$/;
 
 export function isSafeInSiteRoute(route) {
   if (typeof route !== "string") return false;
@@ -22,6 +23,18 @@ export function isSafeInSiteRoute(route) {
   const codePointLength = Array.from(route).length;
   if (codePointLength < 1 || codePointLength > 512) return false;
   return SAFE_IN_SITE_ROUTE_RE.test(route);
+}
+
+export function isValidPageId(pageId) {
+  if (typeof pageId !== "string") return false;
+  if (Array.from(pageId).length > 128) return false;
+  return SAFE_PAGE_ID_RE.test(pageId);
+}
+
+export function isValidHintKey(key) {
+  if (typeof key !== "string") return false;
+  const len = Array.from(key).length;
+  return len >= 1 && len <= 64;
 }
 
 function renderInline(text, target, doc) {
