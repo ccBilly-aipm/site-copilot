@@ -186,10 +186,12 @@ class JsonlConversationStore(ConversationStore):
             raise PermissionDeniedError("Conversation not found")
         meta: dict[str, Any] = {}
         messages: list[dict[str, Any]] = []
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            if not raw_line.strip():
+        # Split strictly on '\n' so Unicode line separators (U+2028/U+2029) inside JSON text never break lines.
+        for raw_line in path.read_text(encoding="utf-8").split("\n"):
+            line = raw_line.rstrip("\r")
+            if not line.strip():
                 continue
-            item = json.loads(raw_line)
+            item = json.loads(line)
             kind = item.get("type")
             if kind == "meta":
                 meta.update(item["data"])

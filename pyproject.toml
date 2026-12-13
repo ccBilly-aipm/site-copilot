@@ -25,6 +25,9 @@ dev = [
 where = ["packages/server-py"]
 include = ["site_copilot*"]
 
+[tool.setuptools.package-data]
+site_copilot = ["bridges/*.ts"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["packages/server-py", "."]

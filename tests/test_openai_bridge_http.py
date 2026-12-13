@@ -1,4 +1,4 @@
-"""Real HTTP integration tests for OpenAICompatibleBridge against a local mock OpenAI SSE server."""
+"""Real HTTP integration tests for OpenAICompatibleBridge including P1-02 (/predict leak) and P1-07 (stream errors, EOF, fast abort, invalid tool JSON)."""
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 
 from site_copilot import (
     ModelSettings,
-    PageContext,
     Principal,
     Router,
     ToolBridge,
@@ -56,7 +55,6 @@ class _MockOpenAIServer:
                     return
 
                 if body.get("stream") is False:
-                    # Predict endpoint
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -93,9 +91,49 @@ class _MockOpenAIServer:
                 messages = body.get("messages") or []
                 has_tool_result = any(m.get("role") == "tool" for m in messages)
 
+                if parent.mode == "in_stream_error":
+                    send_chunk({"error": {"message": "internal error /srv/secret/key sk-test-openai-server-only-key"}})
+                    return
+
+                if parent.mode == "truncated_eof":
+                    send_chunk({"choices": [{"delta": {"content": "partial"}}]})
+                    # Close connection abruptly WITHOUT [DONE] and WITHOUT finish_reason!
+                    return
+
+                if parent.mode == "hang_zero_bytes":
+                    # Stall without sending ANY bytes for 3 seconds (abort must cancel immediately!)
+                    for _ in range(60):
+                        time.sleep(0.05)
+                    return
+
+                if parent.mode == "invalid_tool_json":
+                    send_chunk(
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_bad_json",
+                                                "function": {"name": "get_page_metrics", "arguments": "{broken-json"},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
                 if parent.mode == "slow_abort":
                     for i in range(20):
-                        send_chunk({"choices": [{"delta": {"content": f"part-{i} "}}]})
+                        try:
+                            send_chunk({"choices": [{"delta": {"content": f"part-{i} "}}]})
+                        except OSError:
+                            return
                         time.sleep(0.05)
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
@@ -172,7 +210,6 @@ class _MockOpenAIServer:
                     self.wfile.flush()
                     return
 
-                # Default text stream
                 send_chunk({"choices": [{"delta": {"content": "Hello "}}]})
                 send_chunk({"choices": [{"delta": {"content": "from OpenAI SSE!"}}]})
                 self.wfile.write(b"data: [DONE]\n\n")
@@ -207,20 +244,25 @@ def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
     return events
 
 
-def test_openai_bridge_real_http_streaming_tools_confirm_and_redaction() -> None:
+def test_openai_bridge_real_http_tools_confirm_predict_no_token_leak_and_stream_errors() -> None:
     with _MockOpenAIServer() as mock_srv:
         skills = load_skills_dir(DEMO_SKILLS_DIR)
         specs = {t.name: t for s in skills for t in s.tools}
+        skills_by_tool = {t.name: s for s in skills for t in s.tools}
         saved_feedback: list[dict[str, Any]] = []
+        metrics_calls = 0
+
+        def handle_metrics(args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+            nonlocal metrics_calls
+            metrics_calls += 1
+            return {"route": args["route"], "total_orders": 42}
 
         tool_bridge = ToolBridge()
-        tool_bridge.register(
-            specs["get_page_metrics"],
-            lambda args, ctx: {"route": args["route"], "total_orders": 42},
-        )
+        tool_bridge.register(specs["get_page_metrics"], handle_metrics, skill=skills_by_tool["get_page_metrics"])
         tool_bridge.register(
             specs["submit_feedback"],
             lambda args, ctx: saved_feedback.append(args) or {"saved": True},
+            skill=skills_by_tool["submit_feedback"],
         )
 
         bridge = OpenAICompatibleBridge(
@@ -259,10 +301,9 @@ def test_openai_bridge_real_http_streaming_tools_confirm_and_redaction() -> None
         )
         assert resp.status_code == 200
         events = _parse_sse(resp.text)
-        event_names = [e[0] for e in events]
-        assert "meta" in event_names and "tool" in event_names and "done" in event_names
         done_payload = next(d for e, d in events if e == "done")
         assert "42 (ok)" in done_payload["text"]
+        assert metrics_calls == 1
 
         # 3. Write tool calling hits hard confirmation gate without executing handler
         mock_srv.mode = "write_tool"
@@ -276,10 +317,18 @@ def test_openai_bridge_real_http_streaming_tools_confirm_and_redaction() -> None
         events_write = _parse_sse(resp_write.text)
         confirm_cards = [d for e, d in events_write if e == "ui" and d.get("type") == "confirm"]
         assert len(confirm_cards) == 1
-        assert saved_feedback == []  # MUST NOT execute before user confirms!
+        assert saved_feedback == []
+        token = confirm_cards[0]["token"]
+
+        # P1-02: /predict while confirmation is pending MUST NOT send confirmation token or UI payload upstream!
+        pred_before = client.post("/api/copilot/predict", json={"conversation_id": conv_id}).json()
+        assert len(pred_before["suggestions"]) == 3
+        last_req_before = json.dumps(mock_srv.requests[-1]["body"])
+        assert token not in last_req_before
+        assert "cfm_" not in last_req_before
+        assert '"ui"' not in last_req_before
 
         # 4. Submitting confirmation token executes tool once
-        token = confirm_cards[0]["token"]
         resp_confirm = client.post(
             f"/api/copilot/conversations/{conv_id}/confirm",
             json={"token": token, "approve": True},
@@ -288,42 +337,90 @@ def test_openai_bridge_real_http_streaming_tools_confirm_and_redaction() -> None
         assert len(saved_feedback) == 1
         assert saved_feedback[0]["message"] == "Love it"
 
-        # 5. Upstream 500 error with sensitive key/path is strictly redacted
-        mock_srv.mode = "error_leak"
-        resp_err = client.post(
-            f"/api/copilot/conversations/{conv_id}/messages",
-            json={"message": "Explain gravity", "page": {"version": "1", "route": "/"}},
+        # P1-02: /predict AFTER confirmation completes MUST ALSO NOT leak confirmation token or UI payload!
+        pred_after = client.post("/api/copilot/predict", json={"conversation_id": conv_id}).json()
+        assert len(pred_after["suggestions"]) == 3
+        last_req_after = json.dumps(mock_srv.requests[-1]["body"])
+        assert token not in last_req_after
+        assert "cfm_" not in last_req_after
+        assert '"ui"' not in last_req_after
+
+        # 5. P1-07: HTTP 200 in-stream error emits error (redacted), NEVER done!
+        mock_srv.mode = "in_stream_error"
+        ev_in_err = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "Explain gravity", "page": {"version": "1", "route": "/"}},
+            ).text
         )
-        events_err = _parse_sse(resp_err.text)
-        err_payload = next(d for e, d in events_err if e == "error")
-        assert err_payload["code"] == "bridge_unavailable"
-        assert mock_srv.expected_api_key not in err_payload["message"]
-        assert "/var/private" not in err_payload["message"]
+        assert any(e == "error" for e, _ in ev_in_err)
+        assert not any(e == "done" for e, _ in ev_in_err)
+        err_msg = next(d["message"] for e, d in ev_in_err if e == "error")
+        assert mock_srv.expected_api_key not in err_msg
+        assert "/srv/secret" not in err_msg
 
-        # 6. Predict returns parsed suggestions over real HTTP
-        pred = client.post("/api/copilot/predict", json={"conversation_id": conv_id}).json()
-        assert len(pred["suggestions"]) == 3
+        # 6. P1-07: Truncated EOF after partial delta emits error, NEVER done!
+        mock_srv.mode = "truncated_eof"
+        ev_trunc = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "Explain optics", "page": {"version": "1", "route": "/"}},
+            ).text
+        )
+        assert any(e == "error" for e, _ in ev_trunc)
+        assert not any(e == "done" for e, _ in ev_trunc)
+
+        # 7. P1-07: Invalid JSON tool arguments MUST NOT fall back to {} or invoke handler!
+        mock_srv.mode = "invalid_tool_json"
+        before_calls = metrics_calls
+        ev_bad_json = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={
+                    "message": "Summarize orders metrics",
+                    "page": {"version": "1", "route": "#/orders", "title": "Orders", "text": "42"},
+                },
+            ).text
+        )
+        assert metrics_calls == before_calls  # handler NEVER called!
+        assert any(e == "tool" and d["status"] == "error" for e, d in ev_bad_json)
+        assert any(e == "error" for e, _ in ev_bad_json)
+        assert not any(e == "done" for e, _ in ev_bad_json)
+
+        # 8. Upstream HTTP 500 error redacted
+        mock_srv.mode = "error_leak"
+        ev_500 = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "Explain wind", "page": {"version": "1", "route": "/"}},
+            ).text
+        )
+        err_500 = next(d for e, d in ev_500 if e == "error")
+        assert err_500["code"] == "bridge_unavailable"
+        assert mock_srv.expected_api_key not in err_500["message"]
+        assert "/var/private" not in err_500["message"]
 
 
-def test_openai_bridge_abort_stops_stream_cleanly() -> None:
+def test_openai_bridge_abort_cancels_immediately_even_with_zero_bytes() -> None:
+    # P1-07: Abort while upstream is stalling with 0 bytes MUST cancel quickly and emit stopped, NOT done!
     with _MockOpenAIServer() as mock_srv:
-        mock_srv.mode = "slow_abort"
+        mock_srv.mode = "hang_zero_bytes"
         bridge = OpenAICompatibleBridge(
             api_key=mock_srv.expected_api_key,
             base_url=mock_srv.base_url,
             model="test-gpt-4o-mini",
         )
         router = Router([])
-        decision = router.route(message="tell a long story", page=None, principal=Principal(id="u1"))
+        decision = router.route(message="stall test", page=None, principal=Principal(id="u1"))
         stop_event = asyncio.Event()
 
-        async def run() -> list[str]:
+        async def run() -> tuple[list[str], float]:
             seen: list[str] = []
             req = BridgeTurnRequest(
-                conversation_id="conv-abort",
-                turn_id="turn-abort-1",
+                conversation_id="conv-hang",
+                turn_id="turn-hang-1",
                 principal=Principal(id="u1"),
-                message="tell a long story",
+                message="stall test",
                 history=[],
                 page=None,
                 decision=decision,
@@ -332,13 +429,18 @@ def test_openai_bridge_abort_stops_stream_cleanly() -> None:
                 tool_bridge=ToolBridge(),
                 stop_event=stop_event,
             )
+
+            async def trigger_abort() -> None:
+                await asyncio.sleep(0.1)
+                await bridge.abort("conv-hang", "turn-hang-1")
+
+            t0 = time.monotonic()
+            abort_task = asyncio.create_task(trigger_abort())
             async for ev in bridge.stream(req):
                 seen.append(ev.event)
-                if ev.event == "delta":
-                    await bridge.abort("conv-abort", "turn-abort-1")
-            return seen
+            await abort_task
+            return seen, time.monotonic() - t0
 
-        seen_events = asyncio.run(run())
-        assert "delta" in seen_events
-        assert "stopped" in seen_events
-        assert "done" not in seen_events
+        seen_events, elapsed = asyncio.run(run())
+        assert seen_events == ["stopped"]
+        assert elapsed < 1.0, f"Abort took too long ({elapsed:.2f}s); expected immediate cancellation"

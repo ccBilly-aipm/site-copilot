@@ -6,13 +6,16 @@
 
 - `PageContext v1` (`protocol/page-context.schema.json`) uses `"additionalProperties": false` and explicitly omits any `role`, `roles`, `scopes`, or `principal` fields.
 - The server resolves the caller's `Principal(id, roles, scopes)` via a server-side dependency (`principal_resolver`) backed by your application's own session/auth middleware.
+  - Note: Without a `principal_resolver`, the library falls back to a shared `anonymous` principal, and `examples/fastapi-demo/app.py` uses a local demo cookie + `X-Demo-Role` header for single-user local evaluation only. Production deployments MUST configure a session-authenticated `principal_resolver` returning a unique per-user `Principal.id`.
 - Before calling any `AgentBridge`, `Router` filters candidate skills and tools against `principal.scopes` and the current route. **Unauthorized tools are never exposed in tool schemas sent to the model or subprocess.**
+- Confirmation records bind both the owning **Skill's `required_scopes`** and the **Tool's `required_scopes`**, deep-copy arguments, and recompute the SHA-256 argument digest + HMAC signature before executing.
 
 ## 2. Prompt-Injection Defense
 
-- Visible page text collected from the DOM is stripped of password fields, hidden inputs, and `[data-copilot-ignore]` regions on the client, capped in length on both client and server, and wrapped inside `<untrusted_page_context>` XML fences in the system prompt.
+- Visible page text collected from the DOM is stripped of password fields, hidden inputs, CSS-hidden nodes, `contenteditable` editors, `[data-copilot-ignore]` subtrees (including headings), and sensitive URL query parameters on the client, capped in length on both client and server, and structurally serialized as angle-bracket-escaped JSON inside `<untrusted_page_context>` XML fences.
 - System instructions explicitly declare that `<untrusted_page_context>` is reference data only and can never grant permissions, change policy, or authorize tool calls.
-- Widget Markdown rendering (`packages/widget/markdown.js`) builds DOM nodes with `textContent` only, never parses raw HTML, and allows only `http:` / `https:` links (in-site `link` cards only accept relative `/` or `#/` routes).
+- Conversation history passed to `/predict` and follow-up turns is scrubbed to plain `{role, content}` text only, stripping UI cards, confirmation tokens, and raw tool payloads.
+- Widget Markdown rendering (`packages/widget/markdown.js`) builds DOM nodes with `textContent` only, never parses raw HTML, and allows only `http:` / `https:` links (in-site `link` cards only accept safe relative `/` or `#/` routes without `//` or `\`).
 
 ## 3. Hard Write Confirmation Gate
 
@@ -32,10 +35,11 @@
 - Model API keys and upstream endpoints are held exclusively on the server and never returned by `GET /` or SSE events.
 - `PiRpcBridge` spawns each subprocess with:
   - A fresh per-invocation temporary `HOME`, `TMPDIR`, and `PI_CODING_AGENT_DIR` (`0o700`), cleaned up unconditionally on exit.
-  - A strict environment variable whitelist (never inheriting `os.environ`).
+  - A strict environment variable whitelist (never inheriting `os.environ`, model secrets, or bridge tokens).
   - `PI_OFFLINE=1` by default to prevent implicit telemetry or package fetches.
-  - Secret injection over an inherited anonymous OS pipe (`pass_fds=(read_fd,)`), never via `argv`, temp files, or launch environment variables.
-  - Per-turn short-lived bridge tokens restricted to `127.0.0.1` loopback calls.
+  - Secret injection over an inherited anonymous OS pipe (`pass_fds=(read_fd,)`) held strictly in a private preload closure in memory — never via `argv`, `models.json`, temp files, or `process.env`.
+  - Per-turn short-lived bridge tokens and allowed tool metadata stored in a `0o600` file inside the per-turn `0o700` temp directory (never in `argv` or `process.env`), restricted to `127.0.0.1` loopback calls.
+  - Untrusted page context and sanitized multi-turn history delivered over the RPC `stdin` pipe rather than process `argv`.
 
 ## 5. Error Redaction & Concurrency Limits
 

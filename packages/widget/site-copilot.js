@@ -66,10 +66,15 @@ export class SiteCopilotElement extends HTMLElement {
     this._layout = { x: 0, y: 48, w: 384, h: 640 };
     this._drag = null;
     this._resizing = null;
+    this._contextObserver = null;
+    this._contextRefreshTimer = null;
     this._mediaDark = globalThis.matchMedia?.("(prefers-color-scheme: dark)") || null;
 
     this._onThemeMediaChange = () => this._syncTheme();
-    this._onRouteChange = () => this._updateContextChip();
+    this._onRouteChange = () => {
+      this._updateContextChip();
+      this._scheduleContextRefresh();
+    };
     this._onResize = () => {
       this._clampLayout();
       this._applyLayout();
@@ -119,6 +124,7 @@ export class SiteCopilotElement extends HTMLElement {
     this._syncTrigger();
     this._loadLayout();
     this._updateContextChip();
+    this._observeContextRoot();
     this._mediaDark?.addEventListener?.("change", this._onThemeMediaChange);
     globalThis.addEventListener("hashchange", this._onRouteChange);
     globalThis.addEventListener("popstate", this._onRouteChange);
@@ -129,6 +135,9 @@ export class SiteCopilotElement extends HTMLElement {
   disconnectedCallback() {
     this._turn?.controller?.abort();
     this._predictionController?.abort();
+    this._contextObserver?.disconnect();
+    this._contextObserver = null;
+    clearTimeout(this._contextRefreshTimer);
     this._mediaDark?.removeEventListener?.("change", this._onThemeMediaChange);
     globalThis.removeEventListener("hashchange", this._onRouteChange);
     globalThis.removeEventListener("popstate", this._onRouteChange);
@@ -139,10 +148,42 @@ export class SiteCopilotElement extends HTMLElement {
   attributeChangedCallback(name) {
     if (name === "theme") this._syncTheme();
     if (name === "trigger") this._syncTrigger();
-    if (name === "context-root") this._updateContextChip();
+    if (name === "context-root") {
+      this._observeContextRoot();
+      this._updateContextChip();
+    }
     if (name === "title" && this._titleEl) {
       this._titleEl.textContent = this.getAttribute("title") || "Site Copilot";
     }
+  }
+
+  refreshContext() {
+    this._updateContextChip();
+  }
+
+  _scheduleContextRefresh() {
+    clearTimeout(this._contextRefreshTimer);
+    this._contextRefreshTimer = setTimeout(() => {
+      this._updateContextChip();
+    }, 30);
+  }
+
+  _observeContextRoot() {
+    this._contextObserver?.disconnect();
+    this._contextObserver = null;
+    if (typeof MutationObserver !== "function") return;
+    const target =
+      document.querySelector(this.contextRoot) || document.querySelector("main") || document.body;
+    if (!target) return;
+    this._contextObserver = new MutationObserver(() => {
+      this._scheduleContextRefresh();
+    });
+    this._contextObserver.observe(target, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-page-id", "data-section"],
+    });
   }
 
   open() {
@@ -866,6 +907,7 @@ export class SiteCopilotElement extends HTMLElement {
       this._toast(`Queue limit reached (max ${MAX_QUEUE})`);
       return;
     }
+    this._updateContextChip();
     const item = {
       text,
       page: this._contextEnabled ? this._getPageContext() : null,
@@ -1088,9 +1130,10 @@ export class SiteCopilotElement extends HTMLElement {
   }
 
   async _submitConfirmation(cardItem, approve, cardEl) {
-    if (!this._activeId || this._busy) return;
+    if (!this._activeId || this._busy || cardItem._state === "submitting" || cardItem._resolved) return;
     cardEl.disabled = true;
-    cardItem._resolved = approve ? "approved" : "rejected";
+    cardItem._state = "submitting";
+    cardItem._error = "";
     this._clearPredictions();
     this._setBusy(true);
     this._statusText = approve ? "Executing confirmed action…" : "Cancelling action…";
@@ -1107,6 +1150,7 @@ export class SiteCopilotElement extends HTMLElement {
 
     const controller = new AbortController();
     let streamError = "";
+    let completed = false;
     try {
       const response = await fetch(
         `${this.endpoint}/conversations/${encodeURIComponent(this._activeId)}/confirm`,
@@ -1142,22 +1186,30 @@ export class SiteCopilotElement extends HTMLElement {
             this._scheduleRender();
           } else if (event === "error") {
             streamError = data.message || "Confirmation failed";
-          } else if (event === "done" && data.trace) {
-            assistant.trace = data.trace;
+          } else if (event === "done") {
+            completed = true;
+            if (data.trace) assistant.trace = data.trace;
           }
         },
         controller.signal
       );
       if (streamError) throw new Error(streamError);
+      if (!completed) {
+        throw new Error("Confirmation stream interrupted before completion; status unknown.");
+      }
+      cardItem._state = "resolved";
+      cardItem._resolved = approve ? "approved" : "rejected";
     } catch (error) {
+      cardItem._state = "failed";
+      cardItem._error = error.message || "Confirmation failed; result unknown.";
       assistant.failed = true;
-      assistant.content += (assistant.content ? "\n\n" : "") + error.message;
-      this._toast(error.message);
+      assistant.content += (assistant.content ? "\n\n" : "") + cardItem._error;
+      this._toast(cardItem._error);
     } finally {
       this._statusText = "";
       this._setBusy(false);
       this._renderMessages();
-      if (!assistant.failed) void this._loadPredictions();
+      if (completed && !assistant.failed) void this._loadPredictions();
     }
   }
 
@@ -1221,6 +1273,8 @@ export class SiteCopilotElement extends HTMLElement {
   }
 
   _renderPredictions() {
+    const nearBottom =
+      this._thread.scrollHeight - this._thread.scrollTop - this._thread.clientHeight < 120;
     this._predictionsBox.replaceChildren();
     if (!this._predicting && !this._suggestions.length) return;
     const label = document.createElement("div");
@@ -1234,6 +1288,11 @@ export class SiteCopilotElement extends HTMLElement {
       btn.textContent = `${suggestion} ↗`;
       btn.onclick = () => this._fillSuggestion(suggestion);
       this._predictionsBox.append(btn);
+    }
+    if (nearBottom) {
+      requestAnimationFrame(() => {
+        this._thread.scrollTop = this._thread.scrollHeight;
+      });
     }
   }
 
@@ -1323,7 +1382,10 @@ export class SiteCopilotElement extends HTMLElement {
         const card = document.createElement("fieldset");
         card.className = "sc-card";
         const resolved = Boolean(item._resolved);
-        card.disabled = !active || resolved;
+        const submitting = item._state === "submitting";
+        const failed = item._state === "failed";
+        const expired = Boolean(item.expired) || !item.token;
+        card.disabled = (!active && !failed) || resolved || submitting || expired;
 
         const legend = document.createElement("legend");
         const titleSpan = document.createElement("span");
@@ -1352,7 +1414,21 @@ export class SiteCopilotElement extends HTMLElement {
           const note = document.createElement("small");
           note.textContent = item._resolved === "approved" ? "Confirmed" : "Cancelled";
           body.append(note);
-        } else if (active) {
+        } else if (submitting) {
+          const note = document.createElement("small");
+          note.textContent = "Submitting confirmation…";
+          body.append(note);
+        } else if (expired) {
+          const note = document.createElement("small");
+          note.textContent = "Confirmation expired";
+          body.append(note);
+        } else if (active || failed) {
+          if (failed && item._error) {
+            const errNote = document.createElement("small");
+            errNote.style.color = "var(--sc-danger-text)";
+            errNote.textContent = `Failed: ${item._error}`;
+            body.append(errNote);
+          }
           const actions = document.createElement("div");
           actions.className = "sc-card-actions";
           const rejectBtn = document.createElement("button");
@@ -1364,7 +1440,7 @@ export class SiteCopilotElement extends HTMLElement {
           const approveBtn = document.createElement("button");
           approveBtn.type = "button";
           approveBtn.className = "sc-btn primary";
-          approveBtn.textContent = "Confirm & Run";
+          approveBtn.textContent = failed ? "Retry Confirm" : "Confirm & Run";
           approveBtn.onclick = () => void this._submitConfirmation(item, true, card);
 
           actions.append(rejectBtn, approveBtn);

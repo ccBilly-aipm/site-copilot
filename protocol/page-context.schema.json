@@ -15,7 +15,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^(/|#/)",
+      "pattern": "^(/|#/)(?:[^/\\\\\\u0000-\\u001f\\u007f][^\\\\\\u0000-\\u001f\\u007f]*)?$",
       "description": "Current in-site route path or hash route (e.g. '/orders' or '#/settings')."
     },
     "pageId": {

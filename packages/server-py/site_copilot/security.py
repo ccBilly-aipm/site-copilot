@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import copy
 from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from typing import Any, Callable, Iterable
@@ -81,6 +83,36 @@ def redact_error(exc: BaseException) -> tuple[str, str]:
     return CopilotError.code, CopilotError.public_message
 
 
+_TOKEN_REDACT_RE = re.compile(r"\b(?:cfm_[a-fA-F0-9]+_[a-fA-F0-9]+|brg_[A-Za-z0-9_-]{16,})\b")
+
+
+def sanitize_history_for_model(
+    history: Iterable[dict[str, Any]],
+    *,
+    max_messages: int = 10,
+    max_chars_per_message: int = 2000,
+) -> list[dict[str, str]]:
+    """Keep only plain user/assistant {role, content} text; strip UI cards, tokens, tool payloads."""
+    cleaned: list[dict[str, str]] = []
+    items = list(history)[-max_messages:]
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        content = entry.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        text = _TOKEN_REDACT_RE.sub("[redacted]", content).strip()
+        if not text:
+            continue
+        cleaned.append({"role": role, "content": text[:max_chars_per_message]})
+    return cleaned
+
+
+def _const_eq(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def canonical_args_hash(arguments: dict[str, Any]) -> str:
     payload = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -98,19 +130,33 @@ class PendingConfirmation:
     arguments: dict[str, Any]
     args_hash: str
     expires_at: float
+    skill_id: str = ""
+    required_scopes: tuple[str, ...] = ()
     used: bool = False
 
 
 class ConfirmationTokenManager:
-    """Issues and verifies short-lived, single-use, session- and argument-bound confirmation tokens."""
+    """Issues and verifies short-lived, single-use, session-, scope-, and argument-bound confirmation tokens."""
 
     def __init__(self, *, ttl_seconds: int = 300, secret: bytes | None = None) -> None:
         self._ttl = ttl_seconds
         self._secret = secret or secrets.token_bytes(32)
         self._pending: dict[str, PendingConfirmation] = {}
 
-    def _sign(self, nonce: str, conversation_id: str, principal_id: str, tool_name: str, args_hash: str) -> str:
-        msg = f"{nonce}:{conversation_id}:{principal_id}:{tool_name}:{args_hash}".encode("utf-8")
+    def _sign(
+        self,
+        nonce: str,
+        conversation_id: str,
+        principal_id: str,
+        tool_name: str,
+        args_hash: str,
+        skill_id: str,
+        required_scopes: tuple[str, ...],
+    ) -> str:
+        scopes_key = ",".join(sorted(set(required_scopes)))
+        msg = f"{nonce}:{conversation_id}:{principal_id}:{skill_id}:{tool_name}:{scopes_key}:{args_hash}".encode(
+            "utf-8"
+        )
         sig = hmac.new(self._secret, msg, hashlib.sha256).hexdigest()[:24]
         return f"cfm_{nonce}_{sig}"
 
@@ -129,13 +175,24 @@ class ConfirmationTokenManager:
         risk: str,
         summary: str,
         arguments: dict[str, Any],
+        skill_id: str = "",
+        required_scopes: Iterable[str] = (),
     ) -> PendingConfirmation:
         now = time.time()
         self._prune_expired(now)
         nonce = secrets.token_hex(12)
-        args_copy = json.loads(json.dumps(arguments, ensure_ascii=False))
+        args_copy = copy.deepcopy(json.loads(json.dumps(arguments, ensure_ascii=False)))
         args_digest = canonical_args_hash(args_copy)
-        token = self._sign(nonce, conversation_id, principal_id, tool_name, args_digest)
+        scopes_tuple = tuple(sorted(set(str(s) for s in required_scopes if s)))
+        token = self._sign(
+            nonce,
+            conversation_id,
+            principal_id,
+            tool_name,
+            args_digest,
+            skill_id,
+            scopes_tuple,
+        )
         record = PendingConfirmation(
             token=token,
             conversation_id=conversation_id,
@@ -147,6 +204,8 @@ class ConfirmationTokenManager:
             arguments=args_copy,
             args_hash=args_digest,
             expires_at=now + self._ttl,
+            skill_id=skill_id,
+            required_scopes=scopes_tuple,
         )
         self._pending[token] = record
         return record
@@ -171,23 +230,35 @@ class ConfirmationTokenManager:
         if record.expires_at < now:
             self._pending.pop(token, None)
             raise ConfirmationError("Token expired")
-        if not hmac.compare_digest(record.conversation_id, conversation_id):
+        if not _const_eq(record.conversation_id, conversation_id):
             raise ConfirmationError("Conversation mismatch")
-        if not hmac.compare_digest(record.principal_id, principal_id):
+        if not _const_eq(record.principal_id, principal_id):
             raise ConfirmationError("Principal mismatch")
-        if expected_tool is not None and record.tool_name != expected_tool:
+        if expected_tool is not None and not _const_eq(record.tool_name, expected_tool):
             raise ConfirmationError("Tool mismatch")
+
+        # Recompute SHA-256 of stored arguments to detect any in-process tampering (P2-08)
+        live_args_hash = canonical_args_hash(record.arguments)
+        if not _const_eq(live_args_hash, record.args_hash):
+            raise ConfirmationError("Stored confirmation arguments were tampered")
         if expected_args is not None:
-            if not hmac.compare_digest(record.args_hash, canonical_args_hash(expected_args)):
+            if not _const_eq(live_args_hash, canonical_args_hash(expected_args)):
                 raise ConfirmationError("Arguments mismatch")
-        # Re-verify signature
+
+        # Re-verify HMAC signature over recomputed digest and bound scopes
         parts = token.split("_")
         if len(parts) != 3:
             raise ConfirmationError("Malformed token parts")
         expected_token = self._sign(
-            parts[1], record.conversation_id, record.principal_id, record.tool_name, record.args_hash
+            parts[1],
+            record.conversation_id,
+            record.principal_id,
+            record.tool_name,
+            live_args_hash,
+            record.skill_id,
+            record.required_scopes,
         )
-        if not hmac.compare_digest(token, expected_token):
+        if not _const_eq(token, expected_token):
             raise ConfirmationError("Signature mismatch")
 
         record.used = True

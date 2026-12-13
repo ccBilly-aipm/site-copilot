@@ -1,14 +1,15 @@
 """Tool registry, schema validation, hard write-confirmation gate, and loopback per-turn bridge tokens."""
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import inspect
 import json
 import secrets
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
-from .models import Principal, ToolSpec
+from .models import Principal, SkillDescriptor, ToolSpec
 from .security import (
     ConfirmationError,
     ConfirmationTokenManager,
@@ -42,6 +43,7 @@ class _TurnBridgeSession:
     conversation_id: str
     principal: Principal
     allowed_tools: frozenset[str]
+    tool_skill_scopes: dict[str, tuple[str, tuple[str, ...]]]
     expires_at: float
 
 
@@ -111,14 +113,40 @@ class ToolBridge:
     ) -> None:
         self._specs: dict[str, ToolSpec] = {}
         self._handlers: dict[str, ToolHandler] = {}
+        self._tool_skill_bindings: dict[str, tuple[str, tuple[str, ...]]] = {}
         self.confirmations = confirmation_manager or ConfirmationTokenManager()
         self._max_result_chars = max(200, int(max_result_chars))
         self._bridge_ttl = max(30, int(bridge_token_ttl))
         self._turn_sessions: dict[str, _TurnBridgeSession] = {}
 
-    def register(self, spec: ToolSpec, handler: ToolHandler) -> None:
+    def register(
+        self,
+        spec: ToolSpec,
+        handler: ToolHandler,
+        *,
+        skill: SkillDescriptor | None = None,
+        skill_id: str = "",
+        skill_required_scopes: Iterable[str] = (),
+    ) -> None:
         self._specs[spec.name] = spec
         self._handlers[spec.name] = handler
+        bound_skill_id = skill.id if skill is not None else skill_id
+        bound_scopes = tuple(
+            sorted(
+                set(spec.required_scopes)
+                | set(skill.required_scopes if skill is not None else ())
+                | set(skill_required_scopes)
+            )
+        )
+        self._tool_skill_bindings[spec.name] = (bound_skill_id, bound_scopes)
+
+    def bind_skills(self, skills: Iterable[SkillDescriptor]) -> None:
+        """Bind skill-level required_scopes onto registered tools for full confirmation re-checks."""
+        for skill in skills:
+            for tool in skill.tools:
+                prev_id, prev_scopes = self._tool_skill_bindings.get(tool.name, ("", tool.required_scopes))
+                merged = tuple(sorted(set(prev_scopes) | set(tool.required_scopes) | set(skill.required_scopes)))
+                self._tool_skill_bindings[tool.name] = (skill.id or prev_id, merged)
 
     def get_spec(self, name: str) -> ToolSpec | None:
         return self._specs.get(name)
@@ -132,17 +160,24 @@ class ToolBridge:
         conversation_id: str,
         principal: Principal,
         allowed_tools: set[str] | frozenset[str],
+        matched_skills: Iterable[SkillDescriptor] = (),
     ) -> str:
         now = time.time()
         expired = [k for k, v in self._turn_sessions.items() if v.expires_at < now]
         for k in expired:
             self._turn_sessions.pop(k, None)
+        skill_map: dict[str, tuple[str, tuple[str, ...]]] = {}
+        for skill in matched_skills:
+            for tool in skill.tools:
+                merged = tuple(sorted(set(tool.required_scopes) | set(skill.required_scopes)))
+                skill_map[tool.name] = (skill.id, merged)
         token = f"brg_{secrets.token_urlsafe(32)}"
         self._turn_sessions[token] = _TurnBridgeSession(
             token=token,
             conversation_id=conversation_id,
             principal=principal,
             allowed_tools=frozenset(allowed_tools),
+            tool_skill_scopes=skill_map,
             expires_at=now + self._bridge_ttl,
         )
         return token
@@ -179,6 +214,9 @@ class ToolBridge:
         conversation_id: str,
         allowed_tools: set[str] | frozenset[str] | None = None,
         allow_confirmation_challenge: bool = True,
+        matched_skills: Iterable[SkillDescriptor] = (),
+        skill_id: str = "",
+        required_scopes: Iterable[str] = (),
     ) -> ToolCallResult:
         """Invoke a tool during a normal agent turn. Write/sensitive tools NEVER execute directly."""
         spec = self._specs.get(tool_name)
@@ -187,7 +225,17 @@ class ToolBridge:
             raise PermissionDeniedError(f"Unknown tool: {tool_name}")
         if allowed_tools is not None and tool_name not in allowed_tools:
             raise PermissionDeniedError(f"Tool {tool_name} not allowed for this turn")
-        if not principal.has_scopes(spec.required_scopes):
+
+        bound_skill_id, bound_scopes = self._tool_skill_bindings.get(tool_name, ("", spec.required_scopes))
+        effective_skill_id = skill_id or bound_skill_id
+        effective_scopes = set(spec.required_scopes) | set(bound_scopes) | set(required_scopes)
+        for skill in matched_skills:
+            if any(t.name == tool_name for t in skill.tools):
+                effective_skill_id = effective_skill_id or skill.id
+                effective_scopes.update(skill.required_scopes)
+        combined_scopes = tuple(sorted(effective_scopes))
+
+        if not principal.has_scopes(combined_scopes):
             raise PermissionDeniedError(f"Insufficient scopes for tool {tool_name}")
 
         validated_args = validate_tool_arguments(spec.parameters, arguments)
@@ -204,6 +252,8 @@ class ToolBridge:
                 risk=spec.risk,
                 summary=summary,
                 arguments=validated_args,
+                skill_id=effective_skill_id,
+                required_scopes=combined_scopes,
             )
             card = {
                 "type": "confirm",
@@ -211,7 +261,7 @@ class ToolBridge:
                 "tool": spec.name,
                 "title": f"Confirm: {spec.display_label}",
                 "summary": pending.summary,
-                "arguments": pending.arguments,
+                "arguments": copy.deepcopy(pending.arguments),
                 "risk": "sensitive" if spec.risk == "sensitive" else "write",
                 "expires_at": pending.expires_at,
             }
@@ -231,7 +281,7 @@ class ToolBridge:
         principal: Principal,
         conversation_id: str,
     ) -> tuple[ToolSpec, ToolCallResult]:
-        """Verify and consume a confirmation token, then execute the server-stored arguments."""
+        """Verify and consume a confirmation token, re-check full Skill+Tool scopes, then execute."""
         record = self.confirmations.consume(
             token,
             conversation_id=conversation_id,
@@ -241,9 +291,11 @@ class ToolBridge:
         handler = self._handlers.get(record.tool_name)
         if spec is None or handler is None:
             raise PermissionDeniedError("Tool is no longer registered")
-        if not principal.has_scopes(spec.required_scopes):
-            raise PermissionDeniedError("Caller lacks required scopes")
-        validated_args = validate_tool_arguments(spec.parameters, record.arguments)
+        _, bound_scopes = self._tool_skill_bindings.get(record.tool_name, ("", spec.required_scopes))
+        full_scopes = tuple(sorted(set(spec.required_scopes) | set(bound_scopes) | set(record.required_scopes)))
+        if not principal.has_scopes(full_scopes):
+            raise PermissionDeniedError("Caller lacks required skill or tool scopes")
+        validated_args = validate_tool_arguments(spec.parameters, copy.deepcopy(record.arguments))
         result = await self._run_handler(spec, handler, validated_args, principal, conversation_id, confirmed=True)
         return spec, result
 

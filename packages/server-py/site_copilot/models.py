@@ -11,7 +11,11 @@ ConfirmationMode = Literal["none", "required"]
 
 _ALLOWED_PAGE_KEYS = frozenset({"version", "route", "pageId", "title", "text", "hints"})
 _PAGE_ID_RE = re.compile(r"^[a-zA-Z0-9._:/-]*$")
-_ROUTE_RE = re.compile(r"^(/|#/)")
+SAFE_IN_SITE_ROUTE_RE = re.compile(r"^(/|#/)(?:[^/\\\x00-\x1f\x7f][^\\\x00-\x1f\x7f]*)?$")
+
+
+def is_safe_in_site_route(route: Any) -> bool:
+    return isinstance(route, str) and 1 <= len(route) <= 512 and bool(SAFE_IN_SITE_ROUTE_RE.fullmatch(route))
 
 
 @dataclass(frozen=True)
@@ -60,14 +64,14 @@ def validate_page_context(raw: Any) -> PageContext | None:
     if extra_keys:
         raise ValueError(f"Unexpected page context fields: {sorted(extra_keys)}")
 
-    version = raw.get("version", "1")
+    if "version" not in raw:
+        raise ValueError("Missing required field: version")
+    version = raw.get("version")
     if version != "1":
         raise ValueError("Unsupported page context version")
 
     route = raw.get("route")
-    if not isinstance(route, str) or not route or len(route) > 512:
-        raise ValueError("Invalid route")
-    if not _ROUTE_RE.match(route) or route.startswith("//") or route.startswith("/\\"):
+    if not isinstance(route, str) or not is_safe_in_site_route(route):
         raise ValueError("Route must be a safe in-site path")
 
     page_id = raw.get("pageId", "")

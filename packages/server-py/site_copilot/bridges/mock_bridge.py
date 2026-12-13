@@ -105,6 +105,7 @@ class MockAgentBridge(AgentBridge):
                     principal=req.principal,
                     conversation_id=req.conversation_id,
                     allowed_tools=allowed_names,
+                    matched_skills=decision.matched_skills,
                 )
                 yield AgentEvent("tool", {"name": tool.name, "label": tool.display_label, "status": "done"})
                 page_title = req.page.title if req.page else "Current Page"
@@ -147,6 +148,7 @@ class MockAgentBridge(AgentBridge):
                     conversation_id=req.conversation_id,
                     allowed_tools=allowed_names,
                     allow_confirmation_challenge=True,
+                    matched_skills=decision.matched_skills,
                 )
                 if result.confirm_card:
                     yield AgentEvent("ui", result.confirm_card)
@@ -166,21 +168,28 @@ class MockAgentBridge(AgentBridge):
 
             # Branch 3: guide (site-relevant without executable tools)
             if decision.state == "guide":
-                guide_card = decision.guide_card or {
+                raw_card = decision.guide_card or {
                     "type": "guide",
                     "title": "Navigation Guide",
                     "summary": "This action is available through the site interface.",
                     "steps": ["Open the target section from the navigation bar."],
                     "links": [{"label": "Open Settings", "route": "#/settings"}],
                 }
+                # Deduplicate links by route inside the guide card (no duplicate standalone link cards).
+                seen_routes: set[str] = set()
+                unique_links: list[dict[str, str]] = []
+                for link in raw_card.get("links") or []:
+                    route = str(link.get("route") or "")
+                    if route and route not in seen_routes:
+                        seen_routes.add(route)
+                        unique_links.append({"label": str(link.get("label") or route), "route": route})
+                guide_card = {**raw_card, "links": unique_links}
                 reply = f"Here is how to complete this in the app: **{guide_card['title']}**."
                 async for ev in self._emit_text(reply, req.stop_event):
                     yield ev
                     if ev.event == "stopped":
                         return
                 yield AgentEvent("ui", guide_card)
-                for link in guide_card.get("links") or []:
-                    yield AgentEvent("ui", {"type": "link", "label": link["label"], "route": link["route"]})
                 yield AgentEvent(
                     "done",
                     {"text": reply, "model": model_id, "provider": provider, "stop_reason": "guide"},

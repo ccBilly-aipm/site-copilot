@@ -8,8 +8,15 @@ from typing import Any, AsyncIterator
 import httpx
 
 from ..models import AgentEvent, ModelSettings, PageContext, ToolSpec
-from ..security import BridgeTimeoutError, BridgeUnavailableError
+from ..security import (
+    BridgeTimeoutError,
+    BridgeUnavailableError,
+    ToolExecutionError,
+    sanitize_history_for_model,
+)
 from .base import AgentBridge, BridgeTurnRequest
+
+_VALID_FINISH_REASONS = frozenset({"stop", "tool_calls", "length", "function_call"})
 
 
 def _tool_to_openai_function(spec: ToolSpec) -> dict[str, Any]:
@@ -45,6 +52,33 @@ def _parse_suggestions_json(text: str) -> list[str]:
             if len(cleaned) == 3:
                 break
     return cleaned
+
+
+async def _await_or_stop(awaitable: Any, stop_event: asyncio.Event) -> tuple[bool, Any]:
+    """Await a coroutine while racing against stop_event so abort cancels immediately."""
+    if stop_event.is_set():
+        task = asyncio.ensure_future(awaitable)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return True, None
+    main_task = asyncio.ensure_future(awaitable)
+    stop_task = asyncio.create_task(stop_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {main_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_task in done:
+            main_task.cancel()
+            await asyncio.gather(main_task, return_exceptions=True)
+            return True, None
+        stop_task.cancel()
+        await asyncio.gather(stop_task, return_exceptions=True)
+        return False, main_task.result()
+    except BaseException:
+        main_task.cancel()
+        stop_task.cancel()
+        await asyncio.gather(main_task, stop_task, return_exceptions=True)
+        raise
 
 
 class OpenAICompatibleBridge(AgentBridge):
@@ -101,11 +135,7 @@ class OpenAICompatibleBridge(AgentBridge):
 
     def _build_messages(self, req: BridgeTurnRequest) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": req.system_prompt}]
-        for item in req.history[-10:]:
-            role = item.get("role")
-            content = item.get("content", "")
-            if role in ("user", "assistant") and isinstance(content, str) and content:
-                messages.append({"role": role, "content": content})
+        messages.extend(sanitize_history_for_model(req.history, max_messages=10))
         messages.append({"role": "user", "content": req.message})
         return messages
 
@@ -118,47 +148,92 @@ class OpenAICompatibleBridge(AgentBridge):
         """Yield ('delta', text) or ('tool_calls', list) or ('stopped', None) from OpenAI SSE."""
         url = f"{self._base_url}/chat/completions"
         tool_call_acc: dict[int, dict[str, Any]] = {}
+        saw_done = False
+        finish_reason: str | None = None
+
+        request = client.build_request("POST", url, headers=self._headers(), json=payload)
+        response: httpx.Response | None = None
         try:
-            async with client.stream("POST", url, headers=self._headers(), json=payload) as response:
-                if response.status_code >= 400:
-                    raise BridgeUnavailableError(f"Upstream HTTP {response.status_code}")
-                async for line in response.aiter_lines():
-                    if stop_event.is_set():
-                        yield ("stopped", None)
-                        return
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if raw == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(raw)
-                    except ValueError:
-                        continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    text = delta.get("content")
-                    if isinstance(text, str) and text:
-                        yield ("delta", text)
-                    for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0))
-                        slot = tool_call_acc.setdefault(
-                            idx,
-                            {"id": tc.get("id") or f"call_{idx}", "name": "", "arguments": ""},
-                        )
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["arguments"] += fn["arguments"]
+            stopped, resp_obj = await _await_or_stop(client.send(request, stream=True), stop_event)
+            if stopped:
+                yield ("stopped", None)
+                return
+            response = resp_obj
+            if response.status_code >= 400:
+                raise BridgeUnavailableError(f"Upstream HTTP {response.status_code}")
+
+            line_iter = response.aiter_lines().__aiter__()
+            while True:
+                try:
+                    stopped, line = await _await_or_stop(line_iter.__anext__(), stop_event)
+                except StopAsyncIteration:
+                    break
+                if stopped:
+                    yield ("stopped", None)
+                    return
+                if not line or line.startswith(":"):
+                    continue
+                if not line.startswith("data:"):
+                    # Some OpenAI-compatible gateways return raw JSON error body with HTTP 200
+                    stripped = line.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            obj = json.loads(stripped)
+                        except ValueError:
+                            obj = None
+                        if isinstance(obj, dict) and obj.get("error"):
+                            raise BridgeUnavailableError("Upstream returned inline error payload")
+                    continue
+
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    chunk = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    raise BridgeUnavailableError("Upstream emitted in-stream error object")
+
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                choice0 = choices[0]
+                if choice0.get("finish_reason"):
+                    finish_reason = str(choice0["finish_reason"])
+                delta = choice0.get("delta") or {}
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    yield ("delta", text)
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index", 0))
+                    slot = tool_call_acc.setdefault(
+                        idx,
+                        {"id": tc.get("id") or f"call_{idx}", "name": "", "arguments": ""},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["arguments"] += fn["arguments"]
         except httpx.TimeoutException as exc:
             raise BridgeTimeoutError("Upstream request timed out") from exc
         except httpx.HTTPError as exc:
             raise BridgeUnavailableError("Upstream network error") from exc
+        finally:
+            if response is not None:
+                await response.aclose()
+
+        if stop_event.is_set():
+            yield ("stopped", None)
+            return
+
+        # Strict stream-termination check: reject truncated EOF without [DONE] or valid finish_reason
+        if not saw_done and finish_reason not in _VALID_FINISH_REASONS:
+            raise BridgeUnavailableError("Upstream stream ended prematurely without completion marker")
 
         if tool_call_acc:
             ordered = [tool_call_acc[k] for k in sorted(tool_call_acc)]
@@ -217,7 +292,6 @@ class OpenAICompatibleBridge(AgentBridge):
                         )
                         return
 
-                    # Record assistant tool_calls turn
                     messages.append(
                         {
                             "role": "assistant",
@@ -238,10 +312,19 @@ class OpenAICompatibleBridge(AgentBridge):
                         tool_name = tc["name"]
                         spec = specs_by_name.get(tool_name)
                         label = spec.display_label if spec else tool_name
-                        try:
-                            args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                        except ValueError:
-                            args = {}
+                        raw_args = tc.get("arguments")
+                        if raw_args is None or raw_args == "":
+                            args: dict[str, Any] = {}
+                        else:
+                            try:
+                                parsed_args = json.loads(raw_args)
+                            except ValueError as exc:
+                                yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
+                                raise ToolExecutionError("Invalid JSON tool arguments from model") from exc
+                            if not isinstance(parsed_args, dict):
+                                yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
+                                raise ToolExecutionError("Non-object tool arguments from model")
+                            args = parsed_args
 
                         yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "running"})
                         result = await req.tool_bridge.invoke(
@@ -251,6 +334,7 @@ class OpenAICompatibleBridge(AgentBridge):
                             conversation_id=req.conversation_id,
                             allowed_tools=allowed_names,
                             allow_confirmation_challenge=True,
+                            matched_skills=req.decision.matched_skills,
                         )
                         if result.status == "needs_confirmation" and result.confirm_card:
                             awaiting_confirm = True
@@ -307,9 +391,11 @@ class OpenAICompatibleBridge(AgentBridge):
     ) -> list[str]:
         self.ensure_active()
         model_id = settings.model or self._model
+        # Defense-in-depth: strictly strip UI cards, confirmation tokens, and tool payloads
+        safe_history = sanitize_history_for_model(history, max_messages=4, max_chars_per_message=1200)
         prompt_payload = json.dumps(
             {
-                "history": history[-4:],
+                "history": safe_history,
                 "draft": draft[:500],
                 "page": {"route": page.route, "title": page.title} if page else None,
             },

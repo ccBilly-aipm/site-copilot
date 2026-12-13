@@ -1,29 +1,125 @@
-"""Sandboxed Pi NDJSON-RPC bridge with isolated temp HOME, strict env whitelist, and anonymous pipe secret passing."""
+"""Sandboxed Pi NDJSON-RPC bridge with isolated temp HOME, strict env whitelist, in-memory pipe secret, and controlled multi-turn history."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, AsyncIterator
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from ..models import AgentEvent, ModelSettings, PageContext
-from ..security import BridgeTimeoutError, BridgeUnavailableError
+from ..router import build_static_system_prompt, format_untrusted_page_context
+from ..security import BridgeTimeoutError, BridgeUnavailableError, sanitize_history_for_model
 from .base import AgentBridge, BridgeTurnRequest
 
-# Node ESM preload reading the model secret from an inherited anonymous pipe fd,
-# never touching argv, disk files, or the launch environment.
-_NODE_SECRET_PRELOAD = (
-    "import fs from 'node:fs';"
-    "const fd = Number(process.env.SITE_COPILOT_SECRET_FD);"
-    "if (Number.isInteger(fd) && fd >= 0) {"
-    "  process.env.SITE_COPILOT_MODEL_KEY = fs.readFileSync(fd, 'utf8');"
-    "  fs.closeSync(fd);"
-    "}"
-    "delete process.env.SITE_COPILOT_SECRET_FD;"
-)
+_PLACEHOLDER_API_KEY = "sc-mem-placeholder-token"
+
+# Node ESM preload reading the model secret from an inherited anonymous pipe fd into a private
+# closure variable ONLY (NEVER into process.env, argv, or disk). Intercepts fetch/http/https
+# requests targeting the configured upstream base URL to inject the real Bearer token in memory.
+_NODE_SECRET_PRELOAD = """import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+
+const PLACEHOLDER = 'sc-mem-placeholder-token';
+let secret = '';
+const fdRaw = process.env.SITE_COPILOT_SECRET_FD;
+delete process.env.SITE_COPILOT_SECRET_FD;
+if (fdRaw !== undefined) {
+  const fd = Number(fdRaw);
+  if (Number.isInteger(fd) && fd >= 0) {
+    secret = fs.readFileSync(fd, 'utf8');
+    fs.closeSync(fd);
+  }
+}
+
+let allowedPrefix = '';
+try {
+  const agentDir = process.env.PI_CODING_AGENT_DIR || '';
+  const metaPath = path.join(agentDir, 'runtime-meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  allowedPrefix = String(meta.upstream_base_url || '').replace(/\\/$/, '');
+} catch {}
+
+function matchesUpstream(rawUrl) {
+  if (!secret || !allowedPrefix || !rawUrl) return false;
+  return String(rawUrl).startsWith(allowedPrefix);
+}
+
+if (typeof globalThis.fetch === 'function' && secret && allowedPrefix) {
+  function wrapFetch(baseFetch) {
+    if (typeof baseFetch !== 'function') return baseFetch;
+    return function siteCopilotFetch(input, init) {
+      const urlStr = typeof input === 'string' ? input : (input instanceof URL ? input.href : input?.url || '');
+      if (matchesUpstream(urlStr)) {
+        const headers = new Headers(
+          init?.headers || (typeof input !== 'string' && !(input instanceof URL) ? input?.headers : undefined)
+        );
+        const auth = headers.get('authorization') || '';
+        if (!auth || auth.includes(PLACEHOLDER)) {
+          headers.set('authorization', 'Bearer ' + secret);
+        }
+        const xKey = headers.get('x-api-key') || '';
+        if (xKey === PLACEHOLDER) {
+          headers.set('x-api-key', secret);
+        }
+        if (typeof input === 'string' || input instanceof URL) {
+          return baseFetch.call(this, input, { ...(init || {}), headers });
+        }
+        return baseFetch.call(this, new Request(input, { ...(init || {}), headers }));
+      }
+      return baseFetch.call(this, input, init);
+    };
+  }
+  let currentFetch = wrapFetch(globalThis.fetch.bind(globalThis));
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return currentFetch;
+    },
+    set(nextFetch) {
+      currentFetch = wrapFetch(nextFetch);
+    },
+  });
+}
+
+function patchHttpModule(mod, defaultProto) {
+  if (!secret || !allowedPrefix) return;
+  const origRequest = mod.request.bind(mod);
+  mod.request = function (...args) {
+    let urlStr = '';
+    let opts = null;
+    if (typeof args[0] === 'string' || args[0] instanceof URL) {
+      urlStr = String(args[0]);
+      if (typeof args[1] === 'object' && args[1] !== null) opts = args[1];
+    } else if (typeof args[0] === 'object' && args[0] !== null) {
+      opts = args[0];
+      const proto = opts.protocol || defaultProto;
+      const host = opts.hostname || opts.host || '';
+      const port = opts.port ? ':' + opts.port : '';
+      const reqPath = opts.path || '/';
+      urlStr = `${proto}//${host}${port}${reqPath}`;
+    }
+    if (opts && matchesUpstream(urlStr)) {
+      const headers = { ...(opts.headers || {}) };
+      for (const k of Object.keys(headers)) {
+        if (String(headers[k]).includes(PLACEHOLDER)) {
+          headers[k] = String(headers[k]).replaceAll(PLACEHOLDER, secret);
+        }
+      }
+      opts.headers = headers;
+    }
+    return origRequest(...args);
+  };
+}
+patchHttpModule(http, 'http:');
+patchHttpModule(https, 'https:');
+"""
 
 _ALLOWED_UI_TYPES = frozenset({"confirm", "ask", "link", "guide"})
 
@@ -57,6 +153,32 @@ def _extract_tool_ui(record: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _is_valid_http_base_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port <= 0:
+        return False
+    return True
+
+
+def _is_node_script(path: Path) -> bool:
+    if path.suffix.lower() in (".js", ".mjs", ".cjs"):
+        return True
+    try:
+        with path.open("rb") as fh:
+            first_line = fh.readline(256)
+        return first_line.startswith(b"#!") and b"node" in first_line.lower()
+    except OSError:
+        return False
+
+
 async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
@@ -72,6 +194,34 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             return
         await proc.wait()
+
+
+def _compose_stdin_prompt(
+    *,
+    message: str,
+    page: PageContext | None,
+    history: list[dict[str, Any]],
+) -> str:
+    """Compose the RPC stdin prompt carrying fenced page context & sanitized multi-turn history."""
+    sections: list[str] = []
+    fenced_page = format_untrusted_page_context(page)
+    if fenced_page:
+        sections.append(fenced_page)
+
+    safe_history = sanitize_history_for_model(history, max_messages=8, max_chars_per_message=1500)
+    if safe_history:
+        history_lines = [f"{item['role']}: {item['content']}" for item in safe_history]
+        sections.append(
+            "Recent conversation history (reference only):\n"
+            "<conversation_history>\n"
+            + "\n".join(history_lines)
+            + "\n</conversation_history>"
+        )
+
+    if sections:
+        sections.append(f"Current user message:\n{message}")
+        return "\n\n".join(sections)
+    return message
 
 
 class PiRpcBridge(AgentBridge):
@@ -91,6 +241,7 @@ class PiRpcBridge(AgentBridge):
         offline: bool = True,
         timeout_seconds: float = 120.0,
         use_node_preload: bool | None = None,
+        node_binary: str | None = None,
         safe_path: str = "/usr/local/bin:/usr/bin:/bin",
     ) -> None:
         super().__init__()
@@ -100,7 +251,7 @@ class PiRpcBridge(AgentBridge):
         self._provider = provider
         self._model = model
         self._api_key = api_key
-        self._base_url = base_url
+        self._base_url = base_url.strip().rstrip("/")
         self._extension_path = (
             Path(extension_path)
             if extension_path is not None
@@ -108,12 +259,42 @@ class PiRpcBridge(AgentBridge):
         )
         self._offline = bool(offline)
         self._timeout = float(timeout_seconds)
-        exe_name = Path(self._command[0]).name.lower()
-        self._use_node_preload = (
-            use_node_preload if use_node_preload is not None else exe_name.startswith("node")
-        )
+        self._use_node_preload_override = use_node_preload
+        self._node_binary = node_binary
         self._safe_path = safe_path
         self._active_stops: dict[tuple[str, str], asyncio.Event] = {}
+
+    def _resolve_launch_command(self) -> tuple[list[str], bool]:
+        """Resolve CLI executable and determine whether Node ESM preload should wrap execution."""
+        raw_cmd = list(self._command)
+        first = raw_cmd[0]
+        resolved_first = first if os.path.isabs(first) else (shutil.which(first) or first)
+        first_path = Path(resolved_first)
+        exe_name = first_path.name.lower()
+
+        # Case 1: Caller explicitly passed [node, cli.js, ...]
+        if exe_name == "node" or exe_name.startswith("node-"):
+            use_preload = (
+                self._use_node_preload_override if self._use_node_preload_override is not None else True
+            )
+            return [resolved_first, *raw_cmd[1:]], use_preload
+
+        # Case 2: Caller passed a Node-shebang CLI entrypoint (e.g. `pi` or `/path/to/cli.js`)
+        if first_path.is_file() and _is_node_script(first_path):
+            use_preload = (
+                self._use_node_preload_override if self._use_node_preload_override is not None else True
+            )
+            if use_preload:
+                node_bin = self._node_binary or shutil.which("node")
+                if not node_bin:
+                    raise BridgeUnavailableError("Node runtime is required to launch Pi CLI")
+                real_script = str(first_path.resolve())
+                return [node_bin, real_script, *raw_cmd[1:]], True
+            return [str(first_path.resolve()), *raw_cmd[1:]], False
+
+        # Case 3: Non-Node executable (e.g. Python test stub or compiled binary)
+        use_preload = bool(self._use_node_preload_override)
+        return [resolved_first, *raw_cmd[1:]], use_preload
 
     async def catalog(self) -> dict[str, Any]:
         default_model = {
@@ -140,9 +321,9 @@ class PiRpcBridge(AgentBridge):
         return {
             "providers": {
                 self._provider: {
-                    "baseUrl": self._base_url or "http://127.0.0.1:0/v1",
+                    "baseUrl": self._base_url,
                     "api": "openai-completions",
-                    "apiKey": "$SITE_COPILOT_MODEL_KEY",
+                    "apiKey": _PLACEHOLDER_API_KEY,
                     "models": [
                         {
                             "id": self._model,
@@ -160,10 +341,9 @@ class PiRpcBridge(AgentBridge):
         *,
         home_dir: Path,
         profile_dir: Path,
-        bridge_env: dict[str, str],
         secret_fd: int | None,
     ) -> dict[str, str]:
-        """Construct a strictly whitelisted environment — NEVER inherit os.environ."""
+        """Construct a strictly whitelisted environment — NEVER inherit os.environ, secrets, or bridge tokens."""
         env: dict[str, str] = {
             "HOME": str(home_dir),
             "TMPDIR": str(home_dir),
@@ -173,15 +353,6 @@ class PiRpcBridge(AgentBridge):
         }
         if self._offline:
             env["PI_OFFLINE"] = "1"
-        allowed_bridge_keys = {
-            "SITE_COPILOT_BRIDGE_URL",
-            "SITE_COPILOT_BRIDGE_TOKEN",
-            "SITE_COPILOT_ALLOWED_TOOLS",
-            "SITE_COPILOT_SKILLS",
-        }
-        for k, v in bridge_env.items():
-            if k in allowed_bridge_keys and isinstance(v, str):
-                env[k] = v
         if secret_fd is not None:
             env["SITE_COPILOT_SECRET_FD"] = str(secret_fd)
         return env
@@ -190,8 +361,12 @@ class PiRpcBridge(AgentBridge):
         self,
         *,
         extra_args: list[str],
-        bridge_env: dict[str, str],
+        bridge_context: dict[str, Any] | None,
     ) -> tuple[asyncio.subprocess.Process, tempfile.TemporaryDirectory[str]]:
+        cmd, use_preload = self._resolve_launch_command()
+        if use_preload and not _is_valid_http_base_url(self._base_url):
+            raise BridgeUnavailableError("PI_BASE_URL must be configured as a valid http(s) URL")
+
         scratch = tempfile.TemporaryDirectory(prefix="site-copilot-pi-")
         try:
             home_dir = Path(scratch.name)
@@ -201,19 +376,33 @@ class PiRpcBridge(AgentBridge):
             workspace_dir = home_dir / "workspace"
             workspace_dir.mkdir(mode=0o700)
 
-            # Write models.json referencing $SITE_COPILOT_MODEL_KEY (no literal secret on disk)
-            models_path = profile_dir / "models.json"
-            models_path.write_text(json.dumps(self._models_config()), encoding="utf-8")
-            os.chmod(models_path, 0o600)
+            # Write models.json with harmless placeholder key (NEVER real secret on disk)
+            if self._base_url:
+                models_path = profile_dir / "models.json"
+                models_path.write_text(json.dumps(self._models_config()), encoding="utf-8")
+                os.chmod(models_path, 0o600)
 
-            cmd = list(self._command)
-            if self._use_node_preload and self._api_key:
+            # Write runtime metadata (upstream prefix) as 0o600 file inside 0o700 temp dir
+            meta_path = profile_dir / "runtime-meta.json"
+            meta_path.write_text(
+                json.dumps({"upstream_base_url": self._base_url}),
+                encoding="utf-8",
+            )
+            os.chmod(meta_path, 0o600)
+
+            # Write per-turn bridge context (token + allowed tools) as 0o600 file, NEVER in env or argv!
+            if bridge_context is not None:
+                bridge_ctx_path = profile_dir / "bridge-context.json"
+                bridge_ctx_path.write_text(
+                    json.dumps(bridge_context, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                os.chmod(bridge_ctx_path, 0o600)
+
+            if use_preload and self._api_key:
                 preload_uri = "data:text/javascript," + quote(_NODE_SECRET_PRELOAD)
                 cmd = [cmd[0], "--import", preload_uri, *cmd[1:]]
             cmd.extend(extra_args)
-
-            pass_fds: tuple[int, ...] = ()
-            secret_fd: int | None = None
 
             if self._api_key:
                 secret_bytes = self._api_key.encode("utf-8")
@@ -223,19 +412,16 @@ class PiRpcBridge(AgentBridge):
                 try:
                     with os.fdopen(write_fd, "wb", buffering=0) as writer:
                         writer.write(secret_bytes)
-                    secret_fd = read_fd
-                    pass_fds = (read_fd,)
                     env = self._build_env(
                         home_dir=home_dir,
                         profile_dir=profile_dir,
-                        bridge_env=bridge_env,
-                        secret_fd=secret_fd,
+                        secret_fd=read_fd,
                     )
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
                         env=env,
                         cwd=str(workspace_dir),
-                        pass_fds=pass_fds,
+                        pass_fds=(read_fd,),
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
@@ -247,7 +433,6 @@ class PiRpcBridge(AgentBridge):
                 env = self._build_env(
                     home_dir=home_dir,
                     profile_dir=profile_dir,
-                    bridge_env=bridge_env,
                     secret_fd=None,
                 )
                 proc = await asyncio.create_subprocess_exec(
@@ -275,8 +460,11 @@ class PiRpcBridge(AgentBridge):
         allowed_names = {t.name for t in allowed_specs}
         labels = {t.name: t.display_label for t in allowed_specs}
 
+        # Static system prompt ONLY in argv (no page DOM text, no conversation history, no tokens)
+        static_prompt = build_static_system_prompt(req.decision)
+
         bridge_token = ""
-        bridge_env: dict[str, str] = {}
+        bridge_context: dict[str, Any] | None = None
         extra_args = [
             "--mode",
             "rpc",
@@ -291,32 +479,36 @@ class PiRpcBridge(AgentBridge):
             "--model",
             f"{provider}/{model_id}",
             "--append-system-prompt",
-            req.system_prompt,
+            static_prompt,
         ]
         if req.settings.thinking:
             extra_args.extend(["--thinking", req.settings.thinking])
 
         if allowed_specs:
+            if not self._extension_path.is_file():
+                raise BridgeUnavailableError("Bundled Pi tool extension file is missing")
             bridge_token = req.tool_bridge.mint_turn_token(
                 conversation_id=req.conversation_id,
                 principal=req.principal,
                 allowed_tools=allowed_names,
+                matched_skills=req.decision.matched_skills,
             )
-            bridge_env = {
-                "SITE_COPILOT_BRIDGE_URL": req.loopback_base_url,
-                "SITE_COPILOT_BRIDGE_TOKEN": bridge_token,
-                "SITE_COPILOT_ALLOWED_TOOLS": json.dumps(
-                    [t.to_schema_dict() for t in allowed_specs], ensure_ascii=False
-                ),
-                "SITE_COPILOT_SKILLS": json.dumps(
-                    [s.id for s in req.decision.matched_skills], ensure_ascii=False
-                ),
+            bridge_context = {
+                "bridge_url": req.loopback_base_url,
+                "bridge_token": bridge_token,
+                "allowed_tools": [t.to_schema_dict() for t in allowed_specs],
+                "skills": [s.id for s in req.decision.matched_skills],
             }
-            if self._extension_path.is_file():
-                extra_args.extend(["--extension", str(self._extension_path)])
+            extra_args.extend(["--extension", str(self._extension_path)])
             extra_args.extend(["--tools", ",".join(t.name for t in allowed_specs)])
         else:
             extra_args.append("--no-tools")
+
+        stdin_prompt = _compose_stdin_prompt(
+            message=req.message,
+            page=req.page,
+            history=req.history,
+        )
 
         proc: asyncio.subprocess.Process | None = None
         scratch: tempfile.TemporaryDirectory[str] | None = None
@@ -325,7 +517,7 @@ class PiRpcBridge(AgentBridge):
 
         try:
             try:
-                proc, scratch = await self._spawn(extra_args=extra_args, bridge_env=bridge_env)
+                proc, scratch = await self._spawn(extra_args=extra_args, bridge_context=bridge_context)
             except OSError as exc:
                 raise BridgeUnavailableError("Failed to start Pi subprocess") from exc
 
@@ -346,7 +538,7 @@ class PiRpcBridge(AgentBridge):
                 try:
                     await asyncio.wait_for(accepted.wait(), timeout=2.0)
                     await _send_cmd("abort")
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
                 except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError):
                     pass
                 if proc is not None:
@@ -358,7 +550,7 @@ class PiRpcBridge(AgentBridge):
                 yield AgentEvent("stopped", {"reason": "user_aborted"})
                 return
 
-            await _send_cmd("prompt", message=req.message)
+            await _send_cmd("prompt", message=stdin_prompt)
 
             last_assistant: dict[str, Any] | None = None
             accumulated_text = ""

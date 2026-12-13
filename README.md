@@ -85,16 +85,19 @@ uvicorn app:app --app-dir examples/fastapi-demo --host 127.0.0.1 --port 8000
 
 ### 3. Pi RPC Mode (Sandboxed Subprocess)
 
-Runs each turn in an isolated temporary `HOME` with an environment variable whitelist, optional `PI_OFFLINE=1`, anonymous pipe secret passing (never in argv, files, or launch env), and explicit `pi_extension.ts` + allowed tool list:
+Runs each turn in an isolated temporary `HOME` with an environment variable whitelist, optional `PI_OFFLINE=1`, anonymous pipe secret passing into a private Node preload closure (never in argv, files, or `process.env`), a `0o600` per-turn bridge context file, and bundled `pi_extension.ts`:
 
 ```bash
 COPILOT_BRIDGE=pi \
-PI_COMMAND="/path/to/pi" \
+PI_COMMAND="pi" \
 PI_PROVIDER="openai-compat" \
-PI_MODEL="your-model" \
+PI_BASE_URL="https://api.openai.com/v1" \
+PI_MODEL="gpt-4o-mini" \
 PI_API_KEY="your-api-key" \
 uvicorn app:app --app-dir examples/fastapi-demo --host 127.0.0.1 --port 8000
 ```
+
+> **Production Auth Notice**: `examples/fastapi-demo/app.py` uses an anonymous demo cookie plus an optional `X-Demo-Role` header strictly for single-user local evaluation. When embedding `mount_site_copilot()` into a production application, always pass a `principal_resolver` backed by your real server-side authentication session with a unique `Principal.id` per user.
 
 ## Protocol Contracts
 

@@ -23,6 +23,7 @@ from .security import (
     ValidationError,
     build_redacted_trace,
     redact_error,
+    sanitize_history_for_model,
     validate_origin_and_csrf,
 )
 from .stores import ConversationStore, MemoryConversationStore
@@ -88,8 +89,21 @@ def mount_site_copilot(
     """Mount all site-copilot endpoints onto a FastAPI application in one call."""
     conv_store = store or MemoryConversationStore()
     guard = concurrency_guard or ConcurrencyGuard(max_concurrent_turns=4)
+    tool_bridge.bind_skills(router.skills)
     clean_prefix = "/" + prefix.strip("/")
     api_router = APIRouter(prefix=clean_prefix, tags=["site-copilot"])
+
+    def _sanitize_ui_for_storage(ui_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        safe: list[dict[str, Any]] = []
+        for item in ui_items:
+            if not isinstance(item, dict):
+                continue
+            cleaned = dict(item)
+            if cleaned.get("type") == "confirm":
+                cleaned.pop("token", None)
+                cleaned["expired"] = True
+            safe.append(cleaned)
+        return safe
 
     def _check_mutating_security(request: Request) -> None:
         validate_origin_and_csrf(
@@ -282,7 +296,7 @@ def mount_site_copilot(
                     turn_id=turn_id,
                     principal=principal,
                     message=message,
-                    history=history,
+                    history=sanitize_history_for_model(history),
                     page=page,
                     decision=decision,
                     system_prompt=system_prompt,
@@ -327,7 +341,7 @@ def mount_site_copilot(
                                     "role": "assistant",
                                     "content": done_data.get("text") or assistant_text,
                                     "tools": assistant_tools,
-                                    "ui": assistant_ui,
+                                    "ui": _sanitize_ui_for_storage(assistant_ui),
                                     "timestamp": time.time(),
                                 },
                             )
@@ -432,7 +446,8 @@ def mount_site_copilot(
             conv_id = body.get("conversation_id") or ""
             history: list[dict[str, Any]] = []
             if conv_id:
-                _, history = conv_store.get_conversation(principal.id, conv_id)
+                _, raw_history = conv_store.get_conversation(principal.id, conv_id)
+                history = sanitize_history_for_model(raw_history, max_messages=6)
             suggestions = await bridge.predict(
                 history=history,
                 page=page,
@@ -455,6 +470,7 @@ def mount_site_copilot(
             arguments = body.get("arguments") or {}
             if not isinstance(tool_name, str) or not isinstance(arguments, dict):
                 raise ValidationError("Invalid internal tool call")
+            skill_id, extra_scopes = session.tool_skill_scopes.get(tool_name, ("", ()))
             result = await tool_bridge.invoke(
                 tool_name,
                 arguments,
@@ -462,6 +478,8 @@ def mount_site_copilot(
                 conversation_id=session.conversation_id,
                 allowed_tools=session.allowed_tools,
                 allow_confirmation_challenge=True,
+                skill_id=skill_id,
+                required_scopes=extra_scopes,
             )
             return {
                 "status": result.status,

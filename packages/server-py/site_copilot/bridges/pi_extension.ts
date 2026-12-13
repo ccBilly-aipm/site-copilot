@@ -1,10 +1,11 @@
 // Generic Pi extension bridging per-turn allowed site tools over 127.0.0.1 loopback HTTP.
-// Receives SITE_COPILOT_BRIDGE_URL, SITE_COPILOT_BRIDGE_TOKEN, and SITE_COPILOT_ALLOWED_TOOLS
-// strictly for the current turn. Write/sensitive tools always return a confirmation UI card
-// instead of executing directly.
+// Reads per-turn bridge context strictly from the 0o600 bridge-context.json file inside
+// PI_CODING_AGENT_DIR (never from argv or process.env tokens). Write/sensitive tools always
+// return a confirmation UI card instead of executing directly.
 
-const BRIDGE_URL = (process.env.SITE_COPILOT_BRIDGE_URL || "").replace(/\/$/, "");
-const BRIDGE_TOKEN = process.env.SITE_COPILOT_BRIDGE_TOKEN || "";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 const MAX_OUTPUT_CHARS = 8000;
 
 interface ToolDescriptor {
@@ -14,6 +15,12 @@ interface ToolDescriptor {
   risk: "read" | "write" | "sensitive";
   confirmation: "none" | "required";
   parameters?: Record<string, unknown>;
+}
+
+interface BridgeContextFile {
+  bridge_url?: string;
+  bridge_token?: string;
+  allowed_tools?: ToolDescriptor[];
 }
 
 interface PiExtensionApi {
@@ -30,6 +37,18 @@ interface PiExtensionApi {
   }): void;
 }
 
+function loadBridgeContext(): BridgeContextFile {
+  const agentDir = process.env.PI_CODING_AGENT_DIR || "";
+  if (!agentDir) return {};
+  try {
+    const raw = readFileSync(join(agentDir, "bridge-context.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as BridgeContextFile) : {};
+  } catch {
+    return {};
+  }
+}
+
 function isLoopbackUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -42,40 +61,37 @@ function isLoopbackUrl(raw: string): boolean {
   }
 }
 
-async function callSiteTool(name: string, args: Record<string, unknown>) {
-  if (!BRIDGE_URL || !BRIDGE_TOKEN || !isLoopbackUrl(BRIDGE_URL)) {
-    throw new Error("Site tool bridge is unavailable.");
-  }
-  const response = await fetch(`${BRIDGE_URL}/_internal/tool-call`, {
-    method: "POST",
-    redirect: "error",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Site-Copilot-Bridge-Token": BRIDGE_TOKEN,
-    },
-    body: JSON.stringify({ name, arguments: args || {} }),
-    signal: AbortSignal.timeout(30000),
-  });
-  const text = await response.text();
-  let data: Record<string, unknown> = {};
-  try {
-    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  } catch {
-    data = { output_text: text };
-  }
-  if (!response.ok) {
-    throw new Error(String(data.detail || "Site tool call failed."));
-  }
-  return data;
-}
-
 export default function registerSiteCopilotTools(pi: PiExtensionApi) {
-  let tools: ToolDescriptor[] = [];
-  try {
-    const parsed = JSON.parse(process.env.SITE_COPILOT_ALLOWED_TOOLS || "[]");
-    if (Array.isArray(parsed)) tools = parsed;
-  } catch {
-    tools = [];
+  const ctx = loadBridgeContext();
+  const bridgeUrl = String(ctx.bridge_url || "").replace(/\/$/, "");
+  const bridgeToken = String(ctx.bridge_token || "");
+  const tools = Array.isArray(ctx.allowed_tools) ? ctx.allowed_tools : [];
+
+  async function callSiteTool(name: string, args: Record<string, unknown>) {
+    if (!bridgeUrl || !bridgeToken || !isLoopbackUrl(bridgeUrl)) {
+      throw new Error("Site tool bridge is unavailable.");
+    }
+    const response = await fetch(`${bridgeUrl}/_internal/tool-call`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Site-Copilot-Bridge-Token": bridgeToken,
+      },
+      body: JSON.stringify({ name, arguments: args || {} }),
+      signal: AbortSignal.timeout(30000),
+    });
+    const text = await response.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = { output_text: text };
+    }
+    if (!response.ok) {
+      throw new Error(String(data.detail || "Site tool call failed."));
+    }
+    return data;
   }
 
   const registered = new Set<string>();

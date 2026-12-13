@@ -6,11 +6,10 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .models import GuideSpec, SkillDescriptor, ToolSpec
+from .models import GuideSpec, SkillDescriptor, ToolSpec, is_safe_in_site_route
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,79}$")
 _TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
-_SAFE_ROUTE_RE = re.compile(r"^(/|#/)")
 
 
 def _parse_scalar(raw: str) -> Any:
@@ -267,7 +266,7 @@ def parse_skill_markdown(markdown_text: str, *, fallback_id: str = "") -> SkillD
                 continue
             route = str(raw_link.get("route") or "").strip()
             label = str(raw_link.get("label") or route).strip()
-            if route and _SAFE_ROUTE_RE.match(route) and not route.startswith("//"):
+            if is_safe_in_site_route(route):
                 links.append({"label": label, "route": route})
         guide = GuideSpec(
             title=str(raw_guide.get("title") or name).strip(),

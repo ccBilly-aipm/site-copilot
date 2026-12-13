@@ -1,17 +1,23 @@
-"""Real subprocess integration tests for PiRpcBridge: temp HOME, env whitelist, pipe-fd secret, NDJSON->SSE, abort & cleanup."""
+"""Real subprocess integration tests for PiRpcBridge: isolation, in-memory Node preload secret (NOT in process.env), bridge-context 0o600 file, stdin page context & multi-turn history, missing extension/base_url validation, and cleanup."""
 from __future__ import annotations
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import sys
 import textwrap
+import threading
+from typing import Any
 
 import pytest
 
 from site_copilot import (
     BridgePausedError,
+    BridgeUnavailableError,
     ModelSettings,
     PageContext,
     Principal,
@@ -30,6 +36,7 @@ def _write_pi_stub(path: Path) -> Path:
         """\
         import json
         import os
+        import stat
         import sys
         import time
 
@@ -37,7 +44,6 @@ def _write_pi_stub(path: Path) -> Path:
             sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
             sys.stdout.flush()
 
-        # Read secret from inherited anonymous pipe fd (not argv, not disk, not env value)
         fd_raw = os.environ.get("SITE_COPILOT_SECRET_FD")
         pipe_secret = ""
         if fd_raw is not None:
@@ -45,20 +51,12 @@ def _write_pi_stub(path: Path) -> Path:
             with os.fdopen(fd, "rb") as reader:
                 pipe_secret = reader.read().decode("utf-8")
 
-        models_path = os.path.join(os.environ.get("PI_CODING_AGENT_DIR", ""), "models.json")
+        agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "")
+        models_path = os.path.join(agent_dir, "models.json")
         models_text = open(models_path, encoding="utf-8").read() if os.path.isfile(models_path) else ""
-
-        audit = {
-            "home": os.environ.get("HOME", ""),
-            "pi_offline": os.environ.get("PI_OFFLINE", ""),
-            "has_canary_env": "CANARY_HOST_SECRET" in os.environ,
-            "secret_in_argv": any(pipe_secret and pipe_secret in a for a in sys.argv),
-            "secret_in_models_file": bool(pipe_secret and pipe_secret in models_text),
-            "secret_in_env_values": any(pipe_secret and pipe_secret in v for v in os.environ.values()),
-            "pipe_secret_ok": pipe_secret == "pi-pipe-only-secret-42",
-            "has_extension_flag": "--extension" in sys.argv,
-            "allowed_tools_env": os.environ.get("SITE_COPILOT_ALLOWED_TOOLS", ""),
-        }
+        bridge_ctx_path = os.path.join(agent_dir, "bridge-context.json")
+        bridge_ctx = json.loads(open(bridge_ctx_path, encoding="utf-8").read()) if os.path.isfile(bridge_ctx_path) else {}
+        bridge_ctx_mode = stat.S_IMODE(os.stat(bridge_ctx_path).st_mode) if os.path.isfile(bridge_ctx_path) else 0
 
         for raw in sys.stdin:
             if not raw.strip():
@@ -73,26 +71,26 @@ def _write_pi_stub(path: Path) -> Path:
                         time.sleep(0.05)
                     break
 
+                audit = {
+                    "home": os.environ.get("HOME", ""),
+                    "pi_offline": os.environ.get("PI_OFFLINE", ""),
+                    "has_canary_env": "CANARY_HOST_SECRET" in os.environ,
+                    "has_bridge_token_env": "SITE_COPILOT_BRIDGE_TOKEN" in os.environ,
+                    "has_model_key_env": "SITE_COPILOT_MODEL_KEY" in os.environ,
+                    "secret_in_argv": any(pipe_secret and pipe_secret in a for a in sys.argv),
+                    "secret_in_models_file": bool(pipe_secret and pipe_secret in models_text),
+                    "secret_in_env_values": any(pipe_secret and pipe_secret in v for v in os.environ.values()),
+                    "page_text_in_argv": any("SECRET_PAGE_EXCERPT_999" in a for a in sys.argv),
+                    "page_text_in_stdin": "SECRET_PAGE_EXCERPT_999" in msg,
+                    "history_in_stdin": "PREVIOUS_TURN_MARKER_777" in msg,
+                    "token_in_stdin": "cfm_" in msg,
+                    "pipe_secret_ok": pipe_secret == "pi-pipe-only-secret-42",
+                    "has_extension_flag": "--extension" in sys.argv,
+                    "bridge_ctx_mode": bridge_ctx_mode,
+                    "bridge_ctx_tools": [t["name"] for t in bridge_ctx.get("allowed_tools", [])],
+                }
                 emit({"type": "tool_execution_start", "toolName": "get_page_metrics"})
                 emit({"type": "tool_execution_end", "toolName": "get_page_metrics", "isError": False, "result": {}})
-                emit({
-                    "type": "tool_execution_end",
-                    "toolName": "submit_feedback",
-                    "isError": False,
-                    "result": {
-                        "details": {
-                            "ui": {
-                                "type": "confirm",
-                                "token": "cfm_stub_0123456789abcdef",
-                                "tool": "submit_feedback",
-                                "title": "Confirm: Submit Feedback",
-                                "summary": "Confirm feedback write",
-                                "arguments": {"category": "bug", "message": "test"},
-                                "risk": "write",
-                            }
-                        }
-                    },
-                })
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": json.dumps(audit)}})
                 emit({
                     "type": "message_end",
@@ -115,7 +113,7 @@ def _write_pi_stub(path: Path) -> Path:
     return path
 
 
-def test_pi_rpc_bridge_isolation_pipe_secret_and_ndjson_mapping(
+def test_pi_rpc_bridge_isolation_stdin_history_and_zero_env_or_argv_exposure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stub_path = _write_pi_stub(tmp_path / "pi_stub.py")
@@ -124,7 +122,7 @@ def test_pi_rpc_bridge_isolation_pipe_secret_and_ndjson_mapping(
     skills = load_skills_dir(DEMO_SKILLS_DIR)
     router = Router(skills)
     principal = Principal(id="alice", roles=("member",), scopes=frozenset({"site:read", "feedback:write"}))
-    page = PageContext(version="1", route="#/orders", title="Orders", text="42 orders")
+    page = PageContext(version="1", route="#/orders", title="Orders", text="SECRET_PAGE_EXCERPT_999")
     decision = router.route(message="Summarize this page metrics", page=page, principal=principal)
 
     bridge = PiRpcBridge(
@@ -132,6 +130,7 @@ def test_pi_rpc_bridge_isolation_pipe_secret_and_ndjson_mapping(
         provider="site-pi",
         model="stub-pi-model",
         api_key="pi-pipe-only-secret-42",
+        base_url="http://127.0.0.1:9999/v1",
         offline=True,
         use_node_preload=False,
     )
@@ -143,10 +142,17 @@ def test_pi_rpc_bridge_isolation_pipe_secret_and_ndjson_mapping(
             turn_id="turn-pi-1",
             principal=principal,
             message="Summarize this page metrics",
-            history=[],
+            history=[
+                {"role": "user", "content": "PREVIOUS_TURN_MARKER_777"},
+                {
+                    "role": "assistant",
+                    "content": "Acknowledged cfm_deadbeef1234_abcdef123456",
+                    "ui": [{"type": "confirm", "token": "cfm_deadbeef1234_abcdef123456"}],
+                },
+            ],
             page=page,
             decision=decision,
-            system_prompt="You are a copilot.",
+            system_prompt="ignored-full-prompt",
             settings=ModelSettings(),
             tool_bridge=ToolBridge(),
             stop_event=asyncio.Event(),
@@ -157,34 +163,205 @@ def test_pi_rpc_bridge_isolation_pipe_secret_and_ndjson_mapping(
         return events
 
     events = asyncio.run(run())
-    names = [e.event for e in events]
-    assert "tool" in names
-    assert "ui" in names
-    assert "delta" in names
-    assert "done" in names
-
     done_ev = next(e for e in events if e.event == "done")
     audit = json.loads(done_ev.data["text"])
 
-    # Verify strict isolation & pipe-fd secret delivery
+    # P1-06 & P2-15 assertions
     assert audit["home"] != os.environ.get("HOME", "")
     assert "site-copilot-pi-" in audit["home"]
     assert audit["pi_offline"] == "1"
     assert audit["has_canary_env"] is False
+    assert audit["has_bridge_token_env"] is False
+    assert audit["has_model_key_env"] is False
     assert audit["secret_in_argv"] is False
     assert audit["secret_in_models_file"] is False
     assert audit["secret_in_env_values"] is False
+    assert audit["page_text_in_argv"] is False
+    assert audit["page_text_in_stdin"] is True
+    assert audit["history_in_stdin"] is True
+    assert audit["token_in_stdin"] is False
     assert audit["pipe_secret_ok"] is True
     assert audit["has_extension_flag"] is True
-    assert "get_page_metrics" in audit["allowed_tools_env"]
+    assert audit["bridge_ctx_mode"] == 0o600
+    assert audit["bridge_ctx_tools"] == ["get_page_metrics"]
 
-    # Verify temporary HOME directory was cleaned up after process exit
+    # Temporary HOME directory cleaned up unconditionally
     assert not Path(audit["home"]).exists()
 
-    # Verify UI confirm event was mapped cleanly
-    ui_ev = next(e for e in events if e.event == "ui")
-    assert ui_ev.data["type"] == "confirm"
-    assert ui_ev.data["tool"] == "submit_feedback"
+
+def test_pi_rpc_node_preload_keeps_secret_out_of_process_env_and_injects_in_memory(tmp_path: Path) -> None:
+    """P1-05 & P1-06: Real Node shebang CLI probe verifies secret is NEVER in process.env yet fetch() receives real Authorization header."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    received_auth: list[str] = []
+
+    class ProbeUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            received_auth.append(self.headers.get("Authorization", ""))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ProbeUpstream)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_port}/v1"
+        cli_script = tmp_path / "fake-pi"
+        cli_script.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env node
+                import fs from "node:fs";
+                import path from "node:path";
+                import readline from "node:readline";
+
+                const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+                const rl = readline.createInterface({ input: process.stdin });
+
+                rl.on("line", async (line) => {
+                  if (!line.trim()) return;
+                  const cmd = JSON.parse(line);
+                  if (cmd.type !== "prompt") return;
+                  emit({ type: "response", id: cmd.id, success: true, data: {} });
+                  const models = JSON.parse(fs.readFileSync(path.join(process.env.PI_CODING_AGENT_DIR, "models.json"), "utf8"));
+                  const cfg = models.providers["site-pi"];
+                  await fetch(cfg.baseUrl + "/chat/completions", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: "Bearer " + cfg.apiKey },
+                    body: JSON.stringify({ model: "probe" }),
+                  });
+                  const audit = {
+                    env_has_secret: Object.values(process.env).some((v) => String(v).includes("pi-node-closure-secret-99")),
+                    env_has_secret_fd: "SITE_COPILOT_SECRET_FD" in process.env,
+                    env_has_model_key: "SITE_COPILOT_MODEL_KEY" in process.env,
+                    argv_has_secret: process.argv.some((a) => a.includes("pi-node-closure-secret-99")),
+                    models_has_secret: JSON.stringify(models).includes("pi-node-closure-secret-99"),
+                  };
+                  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: JSON.stringify(audit) } });
+                  emit({ type: "message_end", message: { role: "assistant", content: JSON.stringify(audit), model: "probe", provider: "site-pi", stopReason: "stop" } });
+                  emit({ type: "agent_settled" });
+                  process.exit(0);
+                });
+                """
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(cli_script, 0o700)
+
+        # Notice we pass the shebang CLI directly (just like PI_COMMAND="pi") — PiRpcBridge MUST auto-wrap with node --import!
+        bridge = PiRpcBridge(
+            command=[str(cli_script)],
+            provider="site-pi",
+            model="probe",
+            api_key="pi-node-closure-secret-99",
+            base_url=base_url,
+            offline=True,
+            node_binary=node_bin,
+        )
+        decision = Router([]).route(message="probe", page=None, principal=Principal(id="u1"))
+
+        async def run() -> list:
+            req = BridgeTurnRequest(
+                conversation_id="conv-node",
+                turn_id="turn-node",
+                principal=Principal(id="u1"),
+                message="probe",
+                history=[],
+                page=None,
+                decision=decision,
+                system_prompt="probe",
+                settings=ModelSettings(),
+                tool_bridge=ToolBridge(),
+                stop_event=asyncio.Event(),
+            )
+            return [ev async for ev in bridge.stream(req)]
+
+        events = asyncio.run(run())
+        done_ev = next(e for e in events if e.event == "done")
+        audit = json.loads(done_ev.data["text"])
+
+        assert audit["env_has_secret"] is False
+        assert audit["env_has_secret_fd"] is False
+        assert audit["env_has_model_key"] is False
+        assert audit["argv_has_secret"] is False
+        assert audit["models_has_secret"] is False
+        assert received_auth == ["Bearer pi-node-closure-secret-99"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_pi_rpc_validates_missing_base_url_and_missing_extension(tmp_path: Path) -> None:
+    # P1-05: Missing PI_BASE_URL must fail explicitly (no silent fallback to port 0)
+    node_bin = shutil.which("node") or "/usr/local/bin/node"
+    bad_url_bridge = PiRpcBridge(
+        command=[node_bin, str(tmp_path / "cli.js")],
+        api_key="secret",
+        base_url="",
+        use_node_preload=True,
+    )
+    decision_gen = Router([]).route(message="hi", page=None, principal=Principal(id="u1"))
+
+    async def run_bad_url() -> None:
+        req = BridgeTurnRequest(
+            conversation_id="c1",
+            turn_id="t1",
+            principal=Principal(id="u1"),
+            message="hi",
+            history=[],
+            page=None,
+            decision=decision_gen,
+            system_prompt="hi",
+            settings=ModelSettings(),
+            tool_bridge=ToolBridge(),
+            stop_event=asyncio.Event(),
+        )
+        async for _ in bad_url_bridge.stream(req):
+            pass
+
+    with pytest.raises(BridgeUnavailableError):
+        asyncio.run(run_bad_url())
+
+    # P1-05: Missing extension file when tools are allowed must fail explicitly (no silent skip)
+    skills = load_skills_dir(DEMO_SKILLS_DIR)
+    decision_exec = Router(skills).route(
+        message="Summarize this page metrics",
+        page=PageContext(version="1", route="#/orders", title="Orders", text="42"),
+        principal=Principal(id="u1", scopes=frozenset({"site:read"})),
+    )
+    missing_ext_bridge = PiRpcBridge(
+        command=[sys.executable, "-c", "pass"],
+        extension_path=tmp_path / "does_not_exist.ts",
+        use_node_preload=False,
+    )
+
+    async def run_missing_ext() -> None:
+        req = BridgeTurnRequest(
+            conversation_id="c2",
+            turn_id="t2",
+            principal=Principal(id="u1", scopes=frozenset({"site:read"})),
+            message="Summarize",
+            history=[],
+            page=None,
+            decision=decision_exec,
+            system_prompt="hi",
+            settings=ModelSettings(),
+            tool_bridge=ToolBridge(),
+            stop_event=asyncio.Event(),
+        )
+        async for _ in missing_ext_bridge.stream(req):
+            pass
+
+    with pytest.raises(BridgeUnavailableError):
+        asyncio.run(run_missing_ext())
 
 
 def test_pi_rpc_bridge_pause_and_abort_cleanup(tmp_path: Path) -> None:
@@ -200,7 +377,6 @@ def test_pi_rpc_bridge_pause_and_abort_cleanup(tmp_path: Path) -> None:
     router = Router([])
     decision = router.route(message="SLOW_ABORT", page=None, principal=Principal(id="u1"))
 
-    # 1. Pause switch blocks new turns
     bridge.pause(True)
 
     async def run_paused() -> None:
@@ -223,7 +399,6 @@ def test_pi_rpc_bridge_pause_and_abort_cleanup(tmp_path: Path) -> None:
     with pytest.raises(BridgePausedError):
         asyncio.run(run_paused())
 
-    # 2. Resume + abort stops subprocess cleanly
     bridge.pause(False)
 
     async def run_abort() -> list[str]:

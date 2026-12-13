@@ -1,18 +1,76 @@
-// Default PageContext v1 collector with sensitive form redaction and length limits.
+// Default PageContext v1 collector with sensitive form, hidden CSS, contenteditable, and URL query redaction.
 
 const SENSITIVE_ATTR_PATTERN = /(pass(word|wd)?|secret|token|api[_-]?key|cvv|cvc|ssn|credit|card)/i;
+const SENSITIVE_QUERY_KEY_PATTERN =
+  /(pass(word|wd)?|secret|token|key|auth|code|session|sid|sig|signature|jwt|bearer|credential|ticket)/i;
 const DEFAULT_MAX_TEXT = 6000;
 const DEFAULT_MAX_TITLE = 180;
+
+function sanitizeQueryString(search) {
+  if (!search || !search.startsWith("?")) return "";
+  try {
+    const params = new URLSearchParams(search.slice(1));
+    const kept = [];
+    for (const [k, v] of params.entries()) {
+      if (SENSITIVE_QUERY_KEY_PATTERN.test(k)) continue;
+      kept.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+    }
+    return kept.length ? `?${kept.join("&")}` : "";
+  } catch {
+    return "";
+  }
+}
 
 export function normalizeRoute(loc) {
   if (!loc) return "/";
   const hash = typeof loc.hash === "string" ? loc.hash.trim() : "";
   if (hash.startsWith("#/")) {
-    return hash.slice(0, 512);
+    const [hashPath, hashQuery] = hash.split("?", 2);
+    const cleanPath = hashPath.startsWith("#//") || hashPath.startsWith("#/\\") ? "#/" : hashPath;
+    const cleanQuery = hashQuery ? sanitizeQueryString(`?${hashQuery}`) : "";
+    return `${cleanPath}${cleanQuery}`.slice(0, 512);
   }
-  const pathname = typeof loc.pathname === "string" && loc.pathname.startsWith("/") ? loc.pathname : "/";
-  const search = typeof loc.search === "string" ? loc.search : "";
-  return (pathname + search).slice(0, 512);
+  const rawPath = typeof loc.pathname === "string" && loc.pathname.startsWith("/") ? loc.pathname : "/";
+  const cleanPath = rawPath.startsWith("//") || rawPath.startsWith("/\\") ? "/" : rawPath;
+  const cleanSearch = typeof loc.search === "string" ? sanitizeQueryString(loc.search) : "";
+  return `${cleanPath}${cleanSearch}`.slice(0, 512);
+}
+
+function isCssHidden(node) {
+  const inlineDisplay = String(node?.style?.display || "").trim().toLowerCase();
+  const inlineVis = String(node?.style?.visibility || "").trim().toLowerCase();
+  if (inlineDisplay === "none" || inlineVis === "hidden" || inlineVis === "collapse") {
+    return true;
+  }
+  const styleAttr = typeof node?.getAttribute === "function" ? node.getAttribute("style") || "" : "";
+  if (/(?:^|;)\s*display\s*:\s*none\b/i.test(styleAttr) || /(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\b/i.test(styleAttr)) {
+    return true;
+  }
+  if (typeof globalThis.getComputedStyle === "function" && node?.nodeType === 1) {
+    try {
+      const computed = globalThis.getComputedStyle(node);
+      if (computed) {
+        if (computed.display === "none" || computed.visibility === "hidden" || computed.visibility === "collapse") {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore detached or stub nodes
+    }
+  }
+  return false;
+}
+
+function isContentEditableElement(node) {
+  if (node?.isContentEditable === true) return true;
+  const hasAttr =
+    typeof node?.hasAttribute === "function"
+      ? node.hasAttribute("contenteditable")
+      : typeof node?.getAttribute === "function" && node.getAttribute("contenteditable") !== null;
+  if (!hasAttr) return false;
+  const attr = typeof node?.getAttribute === "function" ? node.getAttribute("contenteditable") : "";
+  const val = String(attr ?? "").trim().toLowerCase();
+  return val === "" || val === "true" || val === "plaintext-only";
 }
 
 export function isSensitiveElement(node) {
@@ -29,6 +87,12 @@ export function isSensitiveElement(node) {
   if (getAttr("aria-hidden") === "true") {
     return true;
   }
+  if (isCssHidden(node)) {
+    return true;
+  }
+  if (isContentEditableElement(node)) {
+    return true;
+  }
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
     const type = getAttr("type").toLowerCase();
     if (type === "password" || type === "hidden") return true;
@@ -40,6 +104,38 @@ export function isSensitiveElement(node) {
   return false;
 }
 
+function isInsideIgnoredOrHidden(node, stopRoot) {
+  let current = node;
+  while (current) {
+    if (isSensitiveElement(current)) return true;
+    if (current === stopRoot) break;
+    current = current.parentNode || current.parentElement || null;
+  }
+  return false;
+}
+
+function findSafeHeadingText(root, doc) {
+  const candidates = [];
+  if (typeof root?.querySelectorAll === "function") {
+    candidates.push(...root.querySelectorAll("h1"));
+  } else if (typeof root?.querySelector === "function") {
+    const h = root.querySelector("h1");
+    if (h) candidates.push(h);
+  }
+  if (!candidates.length && typeof doc?.querySelectorAll === "function") {
+    candidates.push(...doc.querySelectorAll("h1"));
+  } else if (!candidates.length && typeof doc?.querySelector === "function") {
+    const h = doc.querySelector("h1");
+    if (h) candidates.push(h);
+  }
+  for (const heading of candidates) {
+    if (isInsideIgnoredOrHidden(heading, null)) continue;
+    const text = extractSafeText(heading, DEFAULT_MAX_TITLE);
+    if (text) return text;
+  }
+  return "";
+}
+
 export function extractSafeText(root, maxLength = DEFAULT_MAX_TEXT) {
   if (!root) return "";
   const chunks = [];
@@ -47,7 +143,6 @@ export function extractSafeText(root, maxLength = DEFAULT_MAX_TEXT) {
 
   function walk(node) {
     if (!node || length >= maxLength) return;
-    // Text node (nodeType === 3)
     if (node.nodeType === 3) {
       const value = String(node.nodeValue || "").replace(/\s+/g, " ").trim();
       if (!value) return;
@@ -57,12 +152,10 @@ export function extractSafeText(root, maxLength = DEFAULT_MAX_TEXT) {
       length += slice.length + 1;
       return;
     }
-    // Element node (nodeType === 1)
     if (node.nodeType === 1) {
       if (isSensitiveElement(node)) return;
       const tag = String(node.tagName || "").toUpperCase();
-      if (tag === "INPUT" || tag === "TEXTAREA") {
-        // Never leak raw form input values by default; only labels/headings are collected.
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
         return;
       }
       const children = node.childNodes || [];
@@ -90,12 +183,12 @@ export function collectPageContext(options = {}) {
     doc?.body ||
     null;
 
-  const heading = root?.querySelector?.("h1")?.textContent || doc?.querySelector?.("h1")?.textContent || "";
-  const title = (heading.trim() || String(doc?.title || "").trim() || route).slice(0, DEFAULT_MAX_TITLE);
+  const heading = findSafeHeadingText(root, doc);
+  const title = (heading || String(doc?.title || "").trim() || route).slice(0, DEFAULT_MAX_TITLE);
   const pageId =
     root?.getAttribute?.("data-page-id") ||
     doc?.body?.getAttribute?.("data-page-id") ||
-    route.replace(/^#/, "").replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 128) ||
+    route.replace(/^#/, "").split("?", 1)[0].replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 128) ||
     "home";
   const text = extractSafeText(root, maxLength);
 

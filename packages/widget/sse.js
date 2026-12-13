@@ -1,4 +1,4 @@
-// Incremental Server-Sent Events (SSE) parser supporting arbitrary chunk boundaries and CRLF/LF.
+// Incremental Server-Sent Events (SSE) parser supporting arbitrary chunk boundaries and split CRLF frames.
 
 export function createSSEParser(onEvent) {
   let buffer = "";
@@ -6,12 +6,13 @@ export function createSSEParser(onEvent) {
   function emitBlock(block) {
     let eventName = "message";
     const dataLines = [];
-    for (const rawLine of block.split(/\r?\n/)) {
-      if (!rawLine || rawLine.startsWith(":")) continue;
-      if (rawLine.startsWith("event:")) {
-        eventName = rawLine.slice(6).trim() || "message";
-      } else if (rawLine.startsWith("data:")) {
-        dataLines.push(rawLine.slice(5).replace(/^ /, ""));
+    for (const rawLine of block.split("\n")) {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim() || "message";
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).replace(/^ /, ""));
       }
     }
     if (!dataLines.length) return;
@@ -28,7 +29,9 @@ export function createSSEParser(onEvent) {
   return {
     feed(chunk) {
       if (!chunk) return;
-      buffer += chunk.replace(/\r\n/g, "\n");
+      // Append raw chunk first, THEN normalize \r\n so a CR/LF split across chunk boundaries
+      // is reunited before delimiter detection.
+      buffer = (buffer + chunk).replace(/\r\n/g, "\n");
       let boundary;
       while ((boundary = buffer.indexOf("\n\n")) >= 0) {
         const block = buffer.slice(0, boundary);
@@ -37,10 +40,12 @@ export function createSSEParser(onEvent) {
       }
     },
     flush() {
-      if (buffer.trim()) {
-        emitBlock(buffer);
-      }
+      const normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       buffer = "";
+      if (!normalized.trim()) return;
+      for (const block of normalized.split("\n\n")) {
+        if (block.trim()) emitBlock(block);
+      }
     },
   };
 }

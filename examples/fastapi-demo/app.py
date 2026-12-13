@@ -1,13 +1,19 @@
-"""Out-of-the-box FastAPI demo for site-copilot supporting COPILOT_BRIDGE=mock|openai|pi."""
+"""Out-of-the-box FastAPI demo for site-copilot supporting COPILOT_BRIDGE=mock|openai|pi.
+
+NOTE: This demo uses a local browser session cookie + optional X-Demo-Role header for single-user
+local evaluation ONLY. Production deployments MUST replace `resolve_demo_principal` with a
+server-side authentication dependency backed by real user sessions and unique per-user principal IDs.
+"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import secrets
 import sys
 import time
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -35,6 +41,15 @@ from site_copilot.bridges import (  # noqa: E402
     MockAgentBridge,
     OpenAICompatibleBridge,
     PiRpcBridge,
+)
+from site_copilot.models import is_safe_in_site_route  # noqa: E402
+
+_DEMO_COOKIE_NAME = "site_copilot_demo_sid"
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#6c5c98"/>'
+    '<path d="M16 6l2.4 7.6L26 16l-7.6 2.4L16 26l-2.4-7.6L6 16l7.6-2.4z" fill="#ffffff"/>'
+    "</svg>"
 )
 
 
@@ -68,7 +83,7 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
             "category": "suggestion",
             "message": "Add CSV export button on the Orders page.",
             "route": "#/orders",
-            "author": "demo-user",
+            "author": "demo-seed",
             "created_at": time.time() - 3600,
         }
     ]
@@ -84,6 +99,7 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
     tool_bridge = ToolBridge()
 
     specs_by_name = {tool.name: tool for skill in skills for tool in skill.tools}
+    skills_by_tool = {tool.name: skill for skill in skills for tool in skill.tools}
 
     def handle_get_page_metrics(args: dict[str, Any], _ctx: ToolCallContext) -> dict[str, Any]:
         raw_route = str(args.get("route") or "/").strip()
@@ -93,27 +109,44 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
         return {**metrics, "feedback_count": len(feedback_items)}
 
     def handle_submit_feedback(args: dict[str, Any], ctx: ToolCallContext) -> dict[str, Any]:
+        raw_route = str(args.get("route") or "/").strip()
+        safe_route = raw_route if is_safe_in_site_route(raw_route) else "/"
         entry = {
             "id": f"fb-{1001 + len(feedback_items)}",
-            "category": args["category"],
-            "message": args["message"],
-            "route": args.get("route") or "/",
+            "category": str(args["category"]),
+            "message": str(args["message"]),
+            "route": safe_route,
             "author": ctx.principal.id,
             "created_at": time.time(),
         }
         feedback_items.append(entry)
         return {"saved": True, "entry": entry, "total_feedback": len(feedback_items)}
 
-    tool_bridge.register(specs_by_name["get_page_metrics"], handle_get_page_metrics)
-    tool_bridge.register(specs_by_name["submit_feedback"], handle_submit_feedback)
+    tool_bridge.register(
+        specs_by_name["get_page_metrics"],
+        handle_get_page_metrics,
+        skill=skills_by_tool["get_page_metrics"],
+    )
+    tool_bridge.register(
+        specs_by_name["submit_feedback"],
+        handle_submit_feedback,
+        skill=skills_by_tool["submit_feedback"],
+    )
 
     def resolve_demo_principal(request: Request) -> Principal:
-        # Demo helper: server decides roles/scopes; optional header simulates role switching in tests/demo.
+        # Local single-user demo ONLY: separates anonymous browser contexts by cookie when present,
+        # and allows X-Demo-Role for local role testing. Never use header-driven roles in production.
+        raw_sid = request.cookies.get(_DEMO_COOKIE_NAME, "").strip()
+        sid = raw_sid if raw_sid and len(raw_sid) <= 48 and raw_sid.isalnum() else "local"
         role = request.headers.get("x-demo-role", "member").strip().lower()
         if role == "viewer":
-            return Principal(id="demo-viewer", roles=("viewer",), scopes=frozenset({"site:read"}))
+            return Principal(
+                id=f"demo-viewer:{sid}",
+                roles=("viewer",),
+                scopes=frozenset({"site:read"}),
+            )
         return Principal(
-            id="demo-user",
+            id=f"demo-user:{sid}",
             roles=("member",),
             scopes=frozenset({"site:read", "feedback:write"}),
         )
@@ -135,11 +168,23 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
     async def list_feedback() -> dict[str, Any]:
         return {"items": list(reversed(feedback_items))}
 
+    @app.get("/favicon.ico")
+    async def favicon() -> Response:
+        return Response(content=_FAVICON_SVG, media_type="image/svg+xml")
+
     app.mount("/widget", StaticFiles(directory=str(WIDGET_DIR)), name="widget")
 
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    async def index(request: Request) -> Response:
+        response = FileResponse(STATIC_DIR / "index.html")
+        if not request.cookies.get(_DEMO_COOKIE_NAME):
+            response.set_cookie(
+                key=_DEMO_COOKIE_NAME,
+                value=secrets.token_hex(12),
+                httponly=True,
+                samesite="lax",
+            )
+        return response
 
     app.state.feedback_items = feedback_items
     app.state.bridge = active_bridge

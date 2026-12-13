@@ -135,8 +135,9 @@ export const WIDGET_STYLES = `
 
 .sc-fab {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  right: max(12px, env(safe-area-inset-right, 12px));
+  bottom: max(12px, env(safe-area-inset-bottom, 12px));
+  max-width: calc(100vw - 24px);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1099,8 +1100,10 @@ export const WIDGET_STYLES = `
 @media (max-width: 760px) {
   .sc-panel {
     inset: 0 !important;
-    width: auto !important;
-    height: auto !important;
+    width: 100% !important;
+    max-width: 100vw !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
     min-width: 0;
     min-height: 0;
     border: 0;
@@ -1108,6 +1111,11 @@ export const WIDGET_STYLES = `
   }
   .sc-head {
     cursor: default;
+    min-height: 48px;
+    padding: 8px 12px;
+  }
+  .sc-composer {
+    padding: 6px 12px max(10px, env(safe-area-inset-bottom, 10px));
   }
   .sc-resizer {
     display: none;

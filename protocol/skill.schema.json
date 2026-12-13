@@ -103,7 +103,7 @@
             "required": ["label", "route"],
             "properties": {
               "label": { "type": "string", "minLength": 1, "maxLength": 80 },
-              "route": { "type": "string", "pattern": "^(/|#/)" }
+              "route": { "type": "string", "pattern": "^(/|#/)(?:[^/\\\\\\u0000-\\u001f\\u007f][^\\\\\\u0000-\\u001f\\u007f]*)?$" }
             }
           }
         }

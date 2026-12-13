@@ -4,6 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>site-copilot Demo Workspace</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236c5c98'/%3E%3Cpath d='M16 6l2.4 7.6L26 16l-7.6 2.4L16 26l-2.4-7.6L6 16l7.6-2.4z' fill='%23ffffff'/%3E%3C/svg%3E"
+  />
   <style>
     :root {
       color-scheme: dark;
@@ -16,29 +21,45 @@
       --accent: #b6abe8;
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      max-width: 100%;
+      overflow-x: hidden;
+    }
+    body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
-      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
     }
     header {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      padding: 14px 24px;
+      gap: 8px 14px;
+      padding: 12px 16px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
     }
-    .brand { font-weight: 700; letter-spacing: 0.3px; }
-    nav { display: flex; gap: 10px; }
+    .brand {
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      max-width: 100%;
+    }
     nav a {
       color: var(--muted);
       text-decoration: none;
-      padding: 6px 12px;
+      padding: 6px 10px;
       border-radius: 6px;
       border: 1px solid transparent;
       font-size: 13px;
@@ -51,23 +72,25 @@
     main {
       max-width: 960px;
       width: 100%;
-      margin: 24px auto;
-      padding: 0 20px 80px;
+      margin: 20px auto;
+      padding: 0 14px 88px;
       display: grid;
-      gap: 18px;
+      gap: 16px;
     }
     .panel {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 18px 20px;
+      padding: 16px;
+      min-width: 0;
+      overflow-x: auto;
     }
     .panel h1, .panel h2 { margin: 0 0 10px; }
     .muted { color: var(--muted); font-size: 14px; line-height: 1.6; }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 12px;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
       margin-top: 12px;
     }
     .stat {
@@ -87,14 +110,16 @@
       border-radius: 8px;
       padding: 10px 12px;
       font-size: 13px;
+      overflow-wrap: anywhere;
     }
-    .secret-box { margin-top: 12px; display: flex; gap: 8px; align-items: center; }
+    .secret-box { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     input {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 6px;
       padding: 7px 10px;
+      max-width: 100%;
     }
   </style>
 </head>
@@ -122,11 +147,137 @@
   <script type="module">
     const main = document.getElementById("app-main");
     const navLinks = [...document.querySelectorAll("#nav a")];
+    const copilot = document.querySelector("site-copilot");
 
     async function loadFeedback() {
       const res = await fetch("/api/demo/feedback");
       const data = await res.json();
-      return data.items || [];
+      return Array.isArray(data.items) ? data.items : [];
+    }
+
+    // Build feedback panel strictly with textContent and DOM nodes (prevents stored HTML injection).
+    function buildFeedbackPanel(feedback) {
+      const section = document.createElement("section");
+      section.className = "panel";
+
+      const heading = document.createElement("h2");
+      heading.textContent = `Saved Feedback (${feedback.length})`;
+      section.append(heading);
+
+      const list = document.createElement("div");
+      list.className = "feedback-list";
+
+      for (const item of feedback) {
+        const row = document.createElement("div");
+        row.className = "feedback-item";
+
+        const badge = document.createElement("strong");
+        badge.textContent = `[${String(item.category || "general")}] `;
+
+        const body = document.createTextNode(String(item.message || "") + " ");
+
+        const routeSpan = document.createElement("span");
+        routeSpan.className = "muted";
+        routeSpan.textContent = `(${String(item.route || "/")})`;
+
+        row.append(badge, body, routeSpan);
+        list.append(row);
+      }
+
+      section.append(list);
+      return section;
+    }
+
+    function buildStatCard(labelText, valueText) {
+      const stat = document.createElement("div");
+      stat.className = "stat";
+      const label = document.createElement("span");
+      label.className = "muted";
+      label.textContent = labelText;
+      const value = document.createElement("strong");
+      value.textContent = valueText;
+      stat.append(label, value);
+      return stat;
+    }
+
+    function buildPrimaryPanel(hash) {
+      const section = document.createElement("section");
+      section.className = "panel";
+      const h1 = document.createElement("h1");
+      const intro = document.createElement("p");
+      intro.className = "muted";
+
+      if (hash === "#/orders") {
+        main.dataset.pageId = "orders";
+        main.dataset.section = "commerce";
+        h1.textContent = "Orders Overview";
+        intro.textContent = "Track fulfillment progress, pending shipments, and recent customer orders.";
+        const grid = document.createElement("div");
+        grid.className = "grid";
+        grid.append(
+          buildStatCard("Total Orders", "42"),
+          buildStatCard("Pending Shipment", "5"),
+          buildStatCard("Avg Order Value", "$84.50")
+        );
+
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        for (const col of ["Order ID", "Customer", "Status", "Total"]) {
+          const th = document.createElement("th");
+          th.textContent = col;
+          headRow.append(th);
+        }
+        thead.append(headRow);
+        const tbody = document.createElement("tbody");
+        for (const rec of [
+          ["#ORD-2041", "Northwind Co.", "Shipped", "$129.00"],
+          ["#ORD-2042", "Contoso Studio", "Pending", "$74.00"],
+          ["#ORD-2043", "Fabrikam Labs", "Processing", "$50.50"],
+        ]) {
+          const tr = document.createElement("tr");
+          for (const cell of rec) {
+            const td = document.createElement("td");
+            td.textContent = cell;
+            tr.append(td);
+          }
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        section.append(h1, intro, grid, table);
+      } else if (hash === "#/settings") {
+        main.dataset.pageId = "settings";
+        main.dataset.section = "preferences";
+        h1.textContent = "Workspace Settings";
+        intro.textContent =
+          "Manage notifications, digest frequency, and widget theme. Sensitive inputs below are automatically excluded by collector.js.";
+        const box = document.createElement("div");
+        box.className = "secret-box";
+        const label = document.createElement("label");
+        label.htmlFor = "demo-secret";
+        label.textContent = "Sample Password Field (auto-redacted):";
+        const input = document.createElement("input");
+        input.id = "demo-secret";
+        input.type = "password";
+        input.value = "do-not-collect-me";
+        box.append(label, input);
+        section.append(h1, intro, box);
+      } else {
+        main.dataset.pageId = "home";
+        main.dataset.section = "overview";
+        h1.textContent = "Workspace Home";
+        intro.textContent =
+          "Switch between Home, Orders, and Settings to see the floating copilot automatically track page context. Try read-only metrics, write confirmation feedback, guidance, or general Q&A.";
+        const grid = document.createElement("div");
+        grid.className = "grid";
+        grid.append(
+          buildStatCard("Active Users", "128"),
+          buildStatCard("Open Tasks", "7"),
+          buildStatCard("System Status", "Healthy")
+        );
+        section.append(h1, intro, grid);
+      }
+      return section;
     }
 
     async function render() {
@@ -134,80 +285,11 @@
       navLinks.forEach((a) => a.classList.toggle("active", a.dataset.route === hash));
 
       const feedback = await loadFeedback();
-      const feedbackHtml = feedback
-        .map(
-          (item) =>
-            `<div class="feedback-item"><strong>[${item.category}]</strong> ${item.message} <span class="muted">(${item.route})</span></div>`
-        )
-        .join("");
-
-      if (hash === "#/orders") {
-        main.dataset.pageId = "orders";
-        main.dataset.section = "commerce";
-        main.innerHTML = `
-          <section class="panel">
-            <h1>Orders Overview</h1>
-            <p class="muted">Track fulfillment progress, pending shipments, and recent customer orders.</p>
-            <div class="grid">
-              <div class="stat"><span class="muted">Total Orders</span><strong>42</strong></div>
-              <div class="stat"><span class="muted">Pending Shipment</span><strong>5</strong></div>
-              <div class="stat"><span class="muted">Avg Order Value</span><strong>$84.50</strong></div>
-            </div>
-            <table>
-              <thead><tr><th>Order ID</th><th>Customer</th><th>Status</th><th>Total</th></tr></thead>
-              <tbody>
-                <tr><td>#ORD-2041</td><td>Northwind Co.</td><td>Shipped</td><td>$129.00</td></tr>
-                <tr><td>#ORD-2042</td><td>Contoso Studio</td><td>Pending</td><td>$74.00</td></tr>
-                <tr><td>#ORD-2043</td><td>Fabrikam Labs</td><td>Processing</td><td>$50.50</td></tr>
-              </tbody>
-            </table>
-          </section>
-          <section class="panel">
-            <h2>Saved Feedback (${feedback.length})</h2>
-            <div class="feedback-list">${feedbackHtml}</div>
-          </section>
-        `;
-      } else if (hash === "#/settings") {
-        main.dataset.pageId = "settings";
-        main.dataset.section = "preferences";
-        main.innerHTML = `
-          <section class="panel">
-            <h1>Workspace Settings</h1>
-            <p class="muted">Manage notifications, digest frequency, and widget theme. Sensitive inputs below are automatically excluded by collector.js.</p>
-            <div class="secret-box">
-              <label for="demo-secret">Sample Password Field (auto-redacted):</label>
-              <input id="demo-secret" type="password" value="do-not-collect-me" />
-            </div>
-          </section>
-          <section class="panel">
-            <h2>Saved Feedback (${feedback.length})</h2>
-            <div class="feedback-list">${feedbackHtml}</div>
-          </section>
-        `;
-      } else {
-        main.dataset.pageId = "home";
-        main.dataset.section = "overview";
-        main.innerHTML = `
-          <section class="panel">
-            <h1>Workspace Home</h1>
-            <p class="muted">Switch between Home, Orders, and Settings to see the floating copilot automatically track page context. Try read-only metrics, write confirmation feedback, guidance, or general Q&amp;A.</p>
-            <div class="grid">
-              <div class="stat"><span class="muted">Active Users</span><strong>128</strong></div>
-              <div class="stat"><span class="muted">Open Tasks</span><strong>7</strong></div>
-              <div class="stat"><span class="muted">System Status</span><strong>Healthy</strong></div>
-            </div>
-          </section>
-          <section class="panel">
-            <h2>Saved Feedback (${feedback.length})</h2>
-            <div class="feedback-list">${feedbackHtml}</div>
-          </section>
-        `;
-      }
+      main.replaceChildren(buildPrimaryPanel(hash), buildFeedbackPanel(feedback));
+      copilot?.refreshContext?.();
     }
 
     window.addEventListener("hashchange", render);
-    // Refresh feedback list when copilot finishes a confirmed write action
-    const copilot = document.querySelector("site-copilot");
     copilot.host = {
       navigate: (route) => {
         if (route.startsWith("#/")) location.hash = route;
