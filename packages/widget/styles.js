@@ -114,7 +114,6 @@ export const WIDGET_STYLES = `
 }
 
 .sc-root button:focus-visible,
-.sc-root textarea:focus-visible,
 .sc-root input:focus-visible,
 .sc-root select:focus-visible {
   outline: 2px solid var(--sc-accent);
@@ -195,7 +194,7 @@ export const WIDGET_STYLES = `
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 11px 12px;
   background: var(--sc-panel);
   border-bottom: 1px solid var(--sc-border);
   flex: none;
@@ -316,6 +315,8 @@ export const WIDGET_STYLES = `
   display: flex;
   flex-direction: column;
   flex: 1;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   background: var(--sc-panel);
 }
@@ -325,7 +326,7 @@ export const WIDGET_STYLES = `
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 16px 14px 6px;
+  padding: 14px 12px 6px;
   scrollbar-width: thin;
   scrollbar-color: var(--sc-border) transparent;
 }
@@ -796,8 +797,11 @@ export const WIDGET_STYLES = `
 
 .sc-composer {
   flex: none;
-  padding: 6px 14px 14px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 12px 12px;
   background: var(--sc-panel);
+  box-sizing: border-box;
 }
 
 .sc-context {
@@ -867,31 +871,44 @@ export const WIDGET_STYLES = `
 }
 
 .sc-input-box {
-  padding: 9px 11px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px 9px;
   border: 1px solid var(--sc-border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--sc-input);
-  box-shadow: 0 0 0 1px var(--sc-outer);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .sc-input-box:focus-within {
   border-color: var(--sc-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sc-accent) 22%, transparent);
 }
 
 .sc-input-box textarea {
   display: block;
   width: 100%;
+  box-sizing: border-box;
   min-height: 24px;
   max-height: 120px;
+  margin: 0;
   padding: 0;
-  border: 0;
-  outline: 0;
+  border: none;
+  outline: none;
+  box-shadow: none;
   background: transparent;
   resize: none;
   color: var(--sc-text);
   caret-color: var(--sc-cursor);
   font-size: 13.5px;
   line-height: 1.55;
+}
+
+.sc-input-box textarea:focus,
+.sc-input-box textarea:focus-visible {
+  border: none;
+  outline: none;
+  box-shadow: none;
 }
 
 .sc-input-box textarea::placeholder {
@@ -902,11 +919,14 @@ export const WIDGET_STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 6px;
+  min-width: 0;
+  margin-top: 8px;
   gap: 8px;
 }
 
 .sc-status-line {
+  flex: 1;
+  min-width: 0;
   font-size: 11px;
   color: var(--sc-text-3);
   overflow: hidden;
@@ -916,6 +936,7 @@ export const WIDGET_STYLES = `
 
 .sc-composer-actions {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 5px;
 }
@@ -1059,8 +1080,8 @@ export const WIDGET_STYLES = `
 
 .sc-toast {
   position: absolute;
-  left: 14px;
-  right: 14px;
+  left: 12px;
+  right: 12px;
   bottom: 84px;
   padding: 8px 12px;
   border-radius: 6px;
@@ -1115,7 +1136,10 @@ export const WIDGET_STYLES = `
     padding: 8px 12px;
   }
   .sc-composer {
-    padding: 6px 12px max(10px, env(safe-area-inset-bottom, 10px));
+    padding-top: 8px;
+    padding-left: max(12px, env(safe-area-inset-left, 12px));
+    padding-right: max(12px, env(safe-area-inset-right, 12px));
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 12px));
   }
   .sc-resizer {
     display: none;
