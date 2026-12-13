@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 740" width="1120" height="740" role="img" aria-label="site-copilot Three-Layer Architecture">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 13px; font-weight: 400; fill: #475569; }
+      .layer-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+      .layer-title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .layer-path { font-size: 12px; fill: #64748b; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #1e293b; }
+      .card-desc { font-size: 11.5px; fill: #475569; }
+      .arrow-label { font-size: 11.5px; font-weight: 600; fill: #334155; }
+      .boundary-text { font-size: 11px; font-weight: 700; fill: #b45309; }
+    </style>
+    <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.06" />
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+    </marker>
+  </defs>
+
+  <!-- Light rounded canvas so it stays crisp on both GitHub Light and Dark themes -->
+  <rect x="0" y="0" width="1120" height="740" rx="20" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="40" y="46" class="font title">site-copilot · 三层极简安全架构</text>
+  <text x="40" y="68" class="font subtitle">浏览器端零依赖悬浮窗负责交互与只读上下文采集 · 鉴权、路由、写前强确认与模型凭据严格收口服务端</text>
+
+  <!-- ==================== LAYER 1 ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="40" y="92" width="1040" height="150" rx="14" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5" />
+  </g>
+  <rect x="58" y="108" width="76" height="22" rx="11" fill="#eef2ff" />
+  <text x="96" y="123" text-anchor="middle" class="font layer-tag" fill="#4338ca">LAYER 1</text>
+  <text x="146" y="124" class="font layer-title">零依赖前端 Web Component 悬浮窗</text>
+  <text x="1062" y="124" text-anchor="end" class="mono layer-path">packages/widget/ · &lt;site-copilot&gt;</text>
+
+  <!-- Layer 1 Cards -->
+  <rect x="58" y="144" width="238" height="82" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="72" y="166" class="font card-title">Shadow DOM 样式隔离</text>
+  <text x="72" y="186" class="font card-desc">拖拽移动 + 8 向自由缩放</text>
+  <text x="72" y="204" class="font card-desc">Classic / Light / Dark / Auto 主题</text>
+
+  <rect x="312" y="144" width="244" height="82" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="326" y="166" class="font card-title">PageContext v1 采集器</text>
+  <text x="326" y="186" class="font card-desc">自动排除密码框 / 隐藏节点 / ignore</text>
+  <text x="326" y="204" class="font card-desc">严格剥离 role / scope 等特权字段</text>
+
+  <rect x="572" y="144" width="244" height="82" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="586" y="166" class="font card-title">SSE 流式交互与消息队列</text>
+  <text x="586" y="186" class="font card-desc">Confirm / Guide / Link 交互卡片</text>
+  <text x="586" y="204" class="font card-desc">最多 5 条排队 · Stop / Interrupt</text>
+
+  <rect x="832" y="144" width="230" height="82" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="846" y="166" class="font card-title">Trace 透视与追问预测</text>
+  <text x="846" y="186" class="font card-desc">可折叠路由 / 工具执行 Trace 条</text>
+  <text x="846" y="204" class="font card-desc">窄屏 (&lt;=760px) 自动切换全屏抽屉</text>
+
+  <!-- Trust Boundary Line -->
+  <line x1="40" y1="274" x2="1080" y2="274" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="6 5" />
+  <rect x="44" y="261" width="256" height="24" rx="12" fill="#fef3c7" stroke="#f59e0b" stroke-width="1" />
+  <text x="172" y="277" text-anchor="middle" class="font boundary-text">信任边界 · 浏览器与 DOM 视为不可信输入</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="560" y1="242" x2="560" y2="300" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
+  <rect x="574" y="259" width="248" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" />
+  <text x="698" y="276" text-anchor="middle" class="mono arrow-label">HTTPS + SSE (AgentEvent v1)</text>
+
+  <!-- ==================== LAYER 2 ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="40" y="304" width="1040" height="190" rx="14" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5" />
+  </g>
+  <rect x="58" y="320" width="76" height="22" rx="11" fill="#ecfdf5" />
+  <text x="96" y="335" text-anchor="middle" class="font layer-tag" fill="#047857">LAYER 2</text>
+  <text x="146" y="336" class="font layer-title">页面上下文与 Skill 确定性路由 + 服务端写前强确认 Tool Bridge</text>
+  <text x="1062" y="336" text-anchor="end" class="mono layer-path">packages/server-py/site_copilot/</text>
+
+  <!-- Layer 2 Cards -->
+  <rect x="58" y="356" width="322" height="120" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="74" y="378" class="font card-title">SKILL.md 加载与四态确定性路由</text>
+  <text x="74" y="399" class="font card-desc">• execute：已授权只读工具直接执行</text>
+  <text x="74" y="418" class="font card-desc">• ask：写 / 敏感操作强制进入确认态</text>
+  <text x="74" y="437" class="font card-desc">• guide：无写权限时降级为操作指引卡</text>
+  <text x="74" y="456" class="font card-desc">• general：无匹配技能时走通用对话</text>
+
+  <rect x="398" y="356" width="322" height="120" rx="10" fill="#fffbeb" stroke="#fde68a" />
+  <text x="414" y="378" class="font card-title">ToolBridge 写前硬确认护栏</text>
+  <text x="414" y="399" class="font card-desc">• 服务端签发单次确认 Token（HMAC + TTL）</text>
+  <text x="414" y="418" class="font card-desc">• 绑定会话 / 用户 / 工具名 / 参数 SHA-256</text>
+  <text x="414" y="437" class="font card-desc">• 确认时忽略客户端改参，防重放与跨会话</text>
+  <text x="414" y="456" class="font card-desc">• 127.0.0.1 回环单轮短令牌供子进程调用</text>
+
+  <rect x="738" y="356" width="324" height="120" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="754" y="378" class="font card-title">鉴权剪枝、防注入与并发保护</text>
+  <text x="754" y="399" class="font card-desc">• Principal / Scope 服务端校验与工具剪枝</text>
+  <text x="754" y="418" class="font card-desc">• &lt;untrusted_page_context&gt; XML 围栏隔离</text>
+  <text x="754" y="437" class="font card-desc">• 异常统一脱敏为固定错误码，不漏路径密钥</text>
+  <text x="754" y="456" class="font card-desc">• 会话串行锁 + 全局并发信号量限流</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="560" y1="494" x2="560" y2="536" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)" />
+  <rect x="574" y="502" width="218" height="24" rx="6" fill="#f1f5f9" stroke="#cbd5e1" />
+  <text x="683" y="518" text-anchor="middle" class="mono arrow-label">AgentBridge Unified Interface</text>
+
+  <!-- ==================== LAYER 3 ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="40" y="540" width="1040" height="164" rx="14" fill="#ffffff" stroke="#ddd6fe" stroke-width="1.5" />
+  </g>
+  <rect x="58" y="556" width="76" height="22" rx="11" fill="#f5f3ff" />
+  <text x="96" y="571" text-anchor="middle" class="font layer-tag" fill="#6d28d9">LAYER 3</text>
+  <text x="146" y="572" class="font layer-title">可插拔 Agent 桥接后端（凭据永不下发浏览器）</text>
+  <text x="1062" y="572" text-anchor="end" class="mono layer-path">packages/server-py/site_copilot/bridges/</text>
+
+  <!-- Layer 3 Cards -->
+  <rect x="58" y="592" width="322" height="94" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="74" y="615" class="font card-title">MockAgentBridge（默认零凭据）</text>
+  <text x="74" y="636" class="font card-desc">零外部依赖，开箱演示全部四态路由、</text>
+  <text x="74" y="655" class="font card-desc">写前硬确认闭环、Trace 透视与追问推荐</text>
+  <text x="74" y="674" class="mono layer-path">COPILOT_BRIDGE=mock</text>
+
+  <rect x="398" y="592" width="322" height="94" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="414" y="615" class="font card-title">OpenAICompatibleBridge</text>
+  <text x="414" y="636" class="font card-desc">标准 Chat Completions SSE 流式输出 +</text>
+  <text x="414" y="655" class="font card-desc">Function Calling，兼容各类 OpenAI 协议</text>
+  <text x="414" y="674" class="mono layer-path">COPILOT_BRIDGE=openai</text>
+
+  <rect x="738" y="592" width="324" height="94" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+  <text x="754" y="615" class="font card-title">PiRpcBridge（沙箱子进程）</text>
+  <text x="754" y="636" class="font card-desc">独立临时 HOME + 环境变量白名单 +</text>
+  <text x="754" y="655" class="font card-desc">匿名管道 fd 注入密钥 + 内置 pi_extension.ts</text>
+  <text x="754" y="674" class="mono layer-path">COPILOT_BRIDGE=pi</text>
+</svg>
