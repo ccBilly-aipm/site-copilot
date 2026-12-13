@@ -357,8 +357,8 @@ def test_origin_and_csrf_hooks_block_unauthorized_mutating_requests() -> None:
     )
 
 
-def test_demo_app_xss_safe_template_favicon_and_cookie_isolation() -> None:
-    # P1-01, P2-09, P3-18
+def test_demo_app_xss_safe_template_favicon_cookie_and_cookieless_isolation() -> None:
+    # P1-01, P1-02, P2-09, P3-18
     demo_mod = _load_demo_module()
     app = demo_mod.create_demo_app(bridge=MockAgentBridge())
 
@@ -377,6 +377,48 @@ def test_demo_app_xss_safe_template_favicon_and_cookie_isolation() -> None:
 
     # Distinct anonymous browser contexts receive distinct demo_sid cookies and isolated conversations
     c2.get("/")
+    c1_cookie = c1.cookies.get("site_copilot_demo_sid")
+    assert c1_cookie
     conv_id = c1.post("/api/copilot/conversations", json={}).json()["conversation"]["id"]
     assert c1.get(f"/api/copilot/conversations/{conv_id}").status_code == 200
     assert c2.get(f"/api/copilot/conversations/{conv_id}").status_code == 403
+
+    # P2-09: Two cookie-less clients (neither visited /) MUST NOT share a default principal (403!)
+    raw1 = TestClient(app)
+    raw2 = TestClient(app)
+    raw_conv = raw1.post("/api/copilot/conversations", json={}).json()["conversation"]["id"]
+    assert raw2.get(f"/api/copilot/conversations/{raw_conv}").status_code == 403
+
+    # P2-09 + P1-02: Confirmed feedback author MUST NOT contain cookie value or principal_id,
+    # and conversation history MUST store only a safe summary (no raw tool JSON / cookie).
+    r_ask = c1.post(
+        f"/api/copilot/conversations/{conv_id}/messages",
+        json={
+            "message": "Submit feedback: clean checkout",
+            "page": {"version": "1", "route": "#/orders", "title": "Orders", "text": "42"},
+        },
+    )
+    token = ""
+    for block in r_ask.text.strip().split("\n\n"):
+        if "event: ui" in block and '"confirm"' in block:
+            for line in block.splitlines():
+                if line.startswith("data:"):
+                    token = __import__("json").loads(line[5:])["token"]
+    assert token
+
+    r_conf = c1.post(f"/api/copilot/conversations/{conv_id}/confirm", json={"token": token, "approve": True})
+    assert r_conf.status_code == 200
+    assert c1_cookie not in r_conf.text
+
+    # Shared feedback list visible to c2 MUST NOT leak c1's cookie value
+    fb_resp = c2.get("/api/demo/feedback").text
+    assert c1_cookie not in fb_resp
+    assert "demo-user:" not in fb_resp
+    assert "Demo Member" in fb_resp
+
+    # Stored conversation history assistant confirmation message contains only safe summary
+    hist = c1.get(f"/api/copilot/conversations/{conv_id}").json()["messages"]
+    last_msg = hist[-1]["content"]
+    assert last_msg == "Confirmed and completed: Submit Feedback."
+    assert c1_cookie not in last_msg
+    assert "clean checkout" not in last_msg

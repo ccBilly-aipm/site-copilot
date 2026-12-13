@@ -37,20 +37,32 @@ if (fdRaw !== undefined) {
   }
 }
 
-let allowedPrefix = '';
+let baseUrlObj = null;
+let basePath = '/';
 try {
   const agentDir = process.env.PI_CODING_AGENT_DIR || '';
   const metaPath = path.join(agentDir, 'runtime-meta.json');
   const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-  allowedPrefix = String(meta.upstream_base_url || '').replace(/\\/$/, '');
+  const rawBase = String(meta.upstream_base_url || '').trim();
+  if (rawBase) {
+    baseUrlObj = new URL(rawBase);
+    basePath = baseUrlObj.pathname.replace(/\\/+$/, '') || '/';
+  }
 } catch {}
 
 function matchesUpstream(rawUrl) {
-  if (!secret || !allowedPrefix || !rawUrl) return false;
-  return String(rawUrl).startsWith(allowedPrefix);
+  if (!secret || !baseUrlObj || !rawUrl) return false;
+  try {
+    const target = new URL(String(rawUrl));
+    if (target.origin !== baseUrlObj.origin) return false;
+    if (basePath === '/') return true;
+    return target.pathname === basePath || target.pathname.startsWith(basePath + '/');
+  } catch {
+    return false;
+  }
 }
 
-if (typeof globalThis.fetch === 'function' && secret && allowedPrefix) {
+if (typeof globalThis.fetch === 'function' && secret && baseUrlObj) {
   function wrapFetch(baseFetch) {
     if (typeof baseFetch !== 'function') return baseFetch;
     return function siteCopilotFetch(input, init) {
@@ -89,7 +101,7 @@ if (typeof globalThis.fetch === 'function' && secret && allowedPrefix) {
 }
 
 function patchHttpModule(mod, defaultProto) {
-  if (!secret || !allowedPrefix) return;
+  if (!secret || !baseUrlObj) return;
   const origRequest = mod.request.bind(mod);
   mod.request = function (...args) {
     let urlStr = '';
@@ -452,7 +464,6 @@ class PiRpcBridge(AgentBridge):
     async def stream(self, req: BridgeTurnRequest) -> AsyncIterator[AgentEvent]:
         self.ensure_active()
         key = (req.conversation_id, req.turn_id)
-        self._active_stops[key] = req.stop_event
 
         provider = req.settings.provider or self._provider
         model_id = req.settings.model or self._model
@@ -465,57 +476,59 @@ class PiRpcBridge(AgentBridge):
 
         bridge_token = ""
         bridge_context: dict[str, Any] | None = None
-        extra_args = [
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--no-themes",
-            "--no-builtin-tools",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-skills",
-            "--no-prompt-templates",
-            "--no-context-files",
-            "--model",
-            f"{provider}/{model_id}",
-            "--append-system-prompt",
-            static_prompt,
-        ]
-        if req.settings.thinking:
-            extra_args.extend(["--thinking", req.settings.thinking])
-
-        if allowed_specs:
-            if not self._extension_path.is_file():
-                raise BridgeUnavailableError("Bundled Pi tool extension file is missing")
-            bridge_token = req.tool_bridge.mint_turn_token(
-                conversation_id=req.conversation_id,
-                principal=req.principal,
-                allowed_tools=allowed_names,
-                matched_skills=req.decision.matched_skills,
-            )
-            bridge_context = {
-                "bridge_url": req.loopback_base_url,
-                "bridge_token": bridge_token,
-                "allowed_tools": [t.to_schema_dict() for t in allowed_specs],
-                "skills": [s.id for s in req.decision.matched_skills],
-            }
-            extra_args.extend(["--extension", str(self._extension_path)])
-            extra_args.extend(["--tools", ",".join(t.name for t in allowed_specs)])
-        else:
-            extra_args.append("--no-tools")
-
-        stdin_prompt = _compose_stdin_prompt(
-            message=req.message,
-            page=req.page,
-            history=req.history,
-        )
-
         proc: asyncio.subprocess.Process | None = None
         scratch: tempfile.TemporaryDirectory[str] | None = None
         stop_task: asyncio.Task[None] | None = None
         stderr_task: asyncio.Task[bytes] | None = None
 
         try:
+            self._active_stops[key] = req.stop_event
+
+            extra_args = [
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--no-themes",
+                "--no-builtin-tools",
+                "--no-extensions",
+                "--no-mcp",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--model",
+                f"{provider}/{model_id}",
+                "--append-system-prompt",
+                static_prompt,
+            ]
+            if req.settings.thinking:
+                extra_args.extend(["--thinking", req.settings.thinking])
+
+            if allowed_specs:
+                if not self._extension_path.is_file():
+                    raise BridgeUnavailableError("Bundled Pi tool extension file is missing")
+                bridge_token = req.tool_bridge.mint_turn_token(
+                    conversation_id=req.conversation_id,
+                    principal=req.principal,
+                    allowed_tools=allowed_names,
+                    matched_skills=req.decision.matched_skills,
+                )
+                bridge_context = {
+                    "bridge_url": req.loopback_base_url,
+                    "bridge_token": bridge_token,
+                    "allowed_tools": [t.to_schema_dict() for t in allowed_specs],
+                    "skills": [s.id for s in req.decision.matched_skills],
+                }
+                extra_args.extend(["--extension", str(self._extension_path)])
+                extra_args.extend(["--tools", ",".join(t.name for t in allowed_specs)])
+            else:
+                extra_args.append("--no-tools")
+
+            stdin_prompt = _compose_stdin_prompt(
+                message=req.message,
+                page=req.page,
+                history=req.history,
+            )
+
             try:
                 proc, scratch = await self._spawn(extra_args=extra_args, bridge_context=bridge_context)
             except OSError as exc:

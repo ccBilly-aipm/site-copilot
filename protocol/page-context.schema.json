@@ -15,7 +15,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 512,
-      "pattern": "^(/|#/)(?:[^/\\\\\\u0000-\\u001f\\u007f][^\\\\\\u0000-\\u001f\\u007f]*)?$",
+      "pattern": "^(/|#/)(?:[^\\s/\\\\\\u0000-\\u001f\\u007f](?:[^\\\\\\u0000-\\u001f\\u007f]*[^\\s\\\\\\u0000-\\u001f\\u007f])?)?$",
       "description": "Current in-site route path or hash route (e.g. '/orders' or '#/settings')."
     },
     "pageId": {
@@ -37,6 +37,10 @@
     "hints": {
       "type": "object",
       "maxProperties": 24,
+      "propertyNames": {
+        "minLength": 1,
+        "maxLength": 64
+      },
       "additionalProperties": {
         "oneOf": [
           { "type": "string", "maxLength": 256 },

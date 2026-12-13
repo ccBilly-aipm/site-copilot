@@ -36,21 +36,52 @@ export function normalizeRoute(loc) {
   return `${cleanPath}${cleanSearch}`.slice(0, 512);
 }
 
+function isZeroOpacity(raw) {
+  if (raw === null || raw === undefined) return false;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return false;
+  const num = Number.parseFloat(trimmed);
+  return Number.isFinite(num) && num === 0;
+}
+
 function isCssHidden(node) {
   const inlineDisplay = String(node?.style?.display || "").trim().toLowerCase();
   const inlineVis = String(node?.style?.visibility || "").trim().toLowerCase();
-  if (inlineDisplay === "none" || inlineVis === "hidden" || inlineVis === "collapse") {
+  const inlineCv = String(node?.style?.contentVisibility || "").trim().toLowerCase();
+  if (
+    inlineDisplay === "none" ||
+    inlineVis === "hidden" ||
+    inlineVis === "collapse" ||
+    inlineCv === "hidden" ||
+    isZeroOpacity(node?.style?.opacity)
+  ) {
     return true;
   }
   const styleAttr = typeof node?.getAttribute === "function" ? node.getAttribute("style") || "" : "";
-  if (/(?:^|;)\s*display\s*:\s*none\b/i.test(styleAttr) || /(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\b/i.test(styleAttr)) {
+  if (
+    /(?:^|;)\s*display\s*:\s*none\b/i.test(styleAttr) ||
+    /(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)\b/i.test(styleAttr) ||
+    /(?:^|;)\s*content-visibility\s*:\s*hidden\b/i.test(styleAttr) ||
+    /(?:^|;)\s*opacity\s*:\s*0+(?:\.0+)?(?:\s*!important)?\s*(?:;|$)/i.test(styleAttr)
+  ) {
     return true;
   }
   if (typeof globalThis.getComputedStyle === "function" && node?.nodeType === 1) {
     try {
       const computed = globalThis.getComputedStyle(node);
       if (computed) {
-        if (computed.display === "none" || computed.visibility === "hidden" || computed.visibility === "collapse") {
+        const cv = String(
+          computed.contentVisibility || computed.getPropertyValue?.("content-visibility") || ""
+        )
+          .trim()
+          .toLowerCase();
+        if (
+          computed.display === "none" ||
+          computed.visibility === "hidden" ||
+          computed.visibility === "collapse" ||
+          cv === "hidden" ||
+          isZeroOpacity(computed.opacity)
+        ) {
           return true;
         }
       }
@@ -138,6 +169,8 @@ function findSafeHeadingText(root, doc) {
 
 export function extractSafeText(root, maxLength = DEFAULT_MAX_TEXT) {
   if (!root) return "";
+  // Check the root and its entire ancestor chain before collecting anything (P1-04).
+  if (isInsideIgnoredOrHidden(root, null)) return "";
   const chunks = [];
   let length = 0;
 

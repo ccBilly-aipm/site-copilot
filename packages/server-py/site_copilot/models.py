@@ -10,12 +10,18 @@ RiskLevel = Literal["read", "write", "sensitive"]
 ConfirmationMode = Literal["none", "required"]
 
 _ALLOWED_PAGE_KEYS = frozenset({"version", "route", "pageId", "title", "text", "hints"})
-_PAGE_ID_RE = re.compile(r"^[a-zA-Z0-9._:/-]*$")
-SAFE_IN_SITE_ROUTE_RE = re.compile(r"^(/|#/)(?:[^/\\\x00-\x1f\x7f][^\\\x00-\x1f\x7f]*)?$")
+_PAGE_ID_RE = re.compile(r"\A[a-zA-Z0-9._:/-]*\Z")
+SAFE_IN_SITE_ROUTE_RE = re.compile(
+    r"\A(/|#/)(?:[^\s/\\\x00-\x1f\x7f](?:[^\\\x00-\x1f\x7f]*[^\s\\\x00-\x1f\x7f])?)?\Z"
+)
 
 
 def is_safe_in_site_route(route: Any) -> bool:
-    return isinstance(route, str) and 1 <= len(route) <= 512 and bool(SAFE_IN_SITE_ROUTE_RE.fullmatch(route))
+    return (
+        isinstance(route, str)
+        and 1 <= len(route) <= 512
+        and bool(SAFE_IN_SITE_ROUTE_RE.fullmatch(route))
+    )
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,7 @@ def validate_page_context(raw: Any) -> PageContext | None:
         raise ValueError("Invalid hints")
     clean_hints: dict[str, Any] = {}
     for k, v in hints.items():
-        if not isinstance(k, str) or len(k) > 64:
+        if not isinstance(k, str) or not (1 <= len(k) <= 64):
             raise ValueError("Invalid hint key")
         if isinstance(v, (str, int, float, bool)) or v is None:
             if isinstance(v, str) and len(v) > 256:
@@ -104,8 +110,8 @@ def validate_page_context(raw: Any) -> PageContext | None:
 
     return PageContext(
         version="1",
-        route=route.strip(),
-        pageId=page_id.strip(),
+        route=route,
+        pageId=page_id,
         title=title.strip(),
         text=text.strip(),
         hints=clean_hints,

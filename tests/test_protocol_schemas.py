@@ -34,19 +34,26 @@ def _check_type(expected: str, value: Any) -> bool:
     return True
 
 
+def _compile_ecma_pattern(pattern: str) -> re.Pattern[str]:
+    # Translate ECMA-262 \uXXXX escapes into literal characters and anchor ^/$ as \A/\Z.
+    translated = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), pattern)
+    if translated.startswith("^"):
+        translated = r"\A" + translated[1:]
+    if translated.endswith("$") and not translated.endswith(r"\$"):
+        translated = translated[:-1] + r"\Z"
+    return re.compile(translated)
+
+
 def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
     """Strict recursive validator covering all keywords used in protocol/*.schema.json."""
     errors: list[str] = []
 
     if "oneOf" in schema:
         matches = 0
-        sub_errors: list[list[str]] = []
         for variant in schema["oneOf"]:
             errs = validate_against_schema(instance, variant, path)
             if not errs:
                 matches += 1
-            else:
-                sub_errors.append(errs)
         if matches != 1:
             errors.append(f"{path}: expected exactly 1 oneOf match, got {matches}")
         return errors
@@ -66,7 +73,7 @@ def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "
             errors.append(f"{path}: string shorter than minLength {schema['minLength']}")
         if "maxLength" in schema and len(instance) > schema["maxLength"]:
             errors.append(f"{path}: string longer than maxLength {schema['maxLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], instance):
+        if "pattern" in schema and not _compile_ecma_pattern(schema["pattern"]).search(instance):
             errors.append(f"{path}: string {instance!r} does not match pattern {schema['pattern']!r}")
 
     if isinstance(instance, (int, float)) and not isinstance(instance, bool):
@@ -86,6 +93,10 @@ def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "
     if isinstance(instance, dict):
         if "maxProperties" in schema and len(instance) > schema["maxProperties"]:
             errors.append(f"{path}: too many properties")
+        prop_names_schema = schema.get("propertyNames")
+        if isinstance(prop_names_schema, dict):
+            for key in instance.keys():
+                errors.extend(validate_against_schema(key, prop_names_schema, f"{path}.<key:{key}>"))
         for req_key in schema.get("required") or []:
             if req_key not in instance:
                 errors.append(f"{path}: missing required key {req_key!r}")
@@ -132,7 +143,7 @@ def test_page_context_schema_and_runtime_strict_parity() -> None:
     parsed = validate_page_context(valid_sample)
     assert parsed is not None and parsed.route == "#/orders"
 
-    # Parity check: missing version, privileged fields, and unsafe routes rejected by BOTH schema and runtime!
+    # Parity check: missing version, privileged fields, unsafe routes, 65-char hint key, trailing newline pageId!
     bad_samples = [
         {"route": "/orders"},  # missing version
         {"version": "2", "route": "/orders"},
@@ -143,15 +154,39 @@ def test_page_context_schema_and_runtime_strict_parity() -> None:
         {"version": "1", "route": "/\\evil.example/x"},
         {"version": "1", "route": "#//evil.example/x"},
         {"version": "1", "route": "#/\\evil.example/x"},
+        {"version": "1", "route": "/orders\n"},
+        {"version": "1", "route": " /orders"},
+        {"version": "1", "route": "/orders "},
+        {"version": "1", "route": "/" + "a" * 512},  # 513 chars
+        {"version": "1", "route": "/orders", "pageId": "orders\n"},
+        {"version": "1", "route": "/orders", "hints": {"k" * 65: "v"}},
+        {"version": "1", "route": "/orders", "hints": {"": "v"}},
     ]
     for sample in bad_samples:
         assert validate_against_schema(sample, schema), f"Schema should reject {sample}"
         with pytest.raises(ValueError):
             validate_page_context(sample)
 
-    for bad_route in ("//evil", "/\\evil", "#//evil", "#/\\evil", "javascript:alert(1)", "https://a.example"):
+    # Non-BMP 300-emoji route (301 Unicode code points <= 512) accepted by BOTH Schema and runtime!
+    emoji_route = "/" + ("😀" * 300)
+    emoji_sample = {"version": "1", "route": emoji_route}
+    assert validate_against_schema(emoji_sample, schema) == []
+    assert validate_page_context(emoji_sample) is not None
+
+    for bad_route in (
+        "//evil",
+        "/\\evil",
+        "#//evil",
+        "#/\\evil",
+        "/orders\n",
+        " /orders",
+        "/orders ",
+        "/" + "a" * 512,
+        "javascript:alert(1)",
+        "https://a.example",
+    ):
         assert not is_safe_in_site_route(bad_route)
-    for good_route in ("/", "/orders", "/orders/123?page=2", "#/", "#/settings"):
+    for good_route in ("/", "/orders", "/orders/123?page=2", "#/", "#/settings", emoji_route):
         assert is_safe_in_site_route(good_route)
 
 

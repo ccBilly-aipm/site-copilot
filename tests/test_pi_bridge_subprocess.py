@@ -427,3 +427,153 @@ def test_pi_rpc_bridge_pause_and_abort_cleanup(tmp_path: Path) -> None:
     assert "delta" in seen
     assert "stopped" in seen
     assert "done" not in seen
+
+
+def test_pi_rpc_missing_extension_three_failures_leaves_zero_active_stops(tmp_path: Path) -> None:
+    # Pi P2-1: Consecutive early failures must NEVER leak entries in _active_stops!
+    skills = load_skills_dir(DEMO_SKILLS_DIR)
+    decision_exec = Router(skills).route(
+        message="Summarize this page metrics",
+        page=PageContext(version="1", route="#/orders", title="Orders", text="42"),
+        principal=Principal(id="u1", scopes=frozenset({"site:read"})),
+    )
+    bridge = PiRpcBridge(
+        command=[sys.executable, "-c", "pass"],
+        extension_path=tmp_path / "missing_extension.ts",
+        use_node_preload=False,
+    )
+
+    async def fail_once(idx: int) -> None:
+        req = BridgeTurnRequest(
+            conversation_id=f"c-fail-{idx}",
+            turn_id=f"t-fail-{idx}",
+            principal=Principal(id="u1", scopes=frozenset({"site:read"})),
+            message="Summarize",
+            history=[],
+            page=None,
+            decision=decision_exec,
+            system_prompt="hi",
+            settings=ModelSettings(),
+            tool_bridge=ToolBridge(),
+            stop_event=asyncio.Event(),
+        )
+        async for _ in bridge.stream(req):
+            pass
+
+    for i in range(3):
+        with pytest.raises(BridgeUnavailableError):
+            asyncio.run(fail_once(i))
+
+    assert len(bridge._active_stops) == 0
+
+
+def test_pi_rpc_node_preload_strict_origin_and_path_segment_matching(tmp_path: Path) -> None:
+    # Pi P2-2: Preload MUST inject secret ONLY for exact origin + path-segment match!
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available")
+
+    seen_primary: list[tuple[str, str]] = []
+    seen_other: list[tuple[str, str]] = []
+
+    class PrimaryHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            seen_primary.append((self.path, self.headers.get("Authorization", "")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    class OtherOriginHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            seen_other.append((self.path, self.headers.get("Authorization", "")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv1 = ThreadingHTTPServer(("127.0.0.1", 0), PrimaryHandler)
+    srv2 = ThreadingHTTPServer(("127.0.0.1", 0), OtherOriginHandler)
+    threading.Thread(target=srv1.serve_forever, daemon=True).start()
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+
+    try:
+        base_url = f"http://127.0.0.1:{srv1.server_port}/v1"
+        other_url = f"http://127.0.0.1:{srv2.server_port}/v1/chat/completions"
+
+        probe = tmp_path / "url-boundary-pi"
+        probe.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env node
+                import readline from "node:readline";
+                const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+                const rl = readline.createInterface({{ input: process.stdin }});
+                rl.on("line", async (line) => {{
+                  if (!line.trim()) return;
+                  const cmd = JSON.parse(line);
+                  if (cmd.type !== "prompt") return;
+                  emit({{ type: "response", id: cmd.id, success: true, data: {{}} }});
+                  const hdr = {{ Authorization: "Bearer sc-mem-placeholder-token" }};
+                  // 1. Exact path segment match -> MUST inject real secret
+                  await fetch("{base_url}/chat/completions", {{ method: "POST", headers: hdr }});
+                  // 2. Same origin, prefix-spoofed path /v1-evil -> MUST NOT inject real secret
+                  await fetch("http://127.0.0.1:{srv1.server_port}/v1-evil/chat/completions", {{ method: "POST", headers: hdr }});
+                  // 3. Different origin (different port) -> MUST NOT inject real secret
+                  await fetch("{other_url}", {{ method: "POST", headers: hdr }});
+                  emit({{ type: "message_update", assistantMessageEvent: {{ type: "text_delta", delta: "ok" }} }});
+                  emit({{ type: "message_end", message: {{ role: "assistant", content: "ok", model: "m", provider: "site-pi", stopReason: "stop" }} }});
+                  emit({{ type: "agent_settled" }});
+                  process.exit(0);
+                }});
+                """
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(probe, 0o700)
+
+        bridge = PiRpcBridge(
+            command=[str(probe)],
+            provider="site-pi",
+            model="m",
+            api_key="exact-origin-only-secret",
+            base_url=base_url,
+            node_binary=node_bin,
+        )
+        decision = Router([]).route(message="probe", page=None, principal=Principal(id="u1"))
+
+        async def run() -> None:
+            req = BridgeTurnRequest(
+                conversation_id="c-url",
+                turn_id="t-url",
+                principal=Principal(id="u1"),
+                message="probe",
+                history=[],
+                page=None,
+                decision=decision,
+                system_prompt="probe",
+                settings=ModelSettings(),
+                tool_bridge=ToolBridge(),
+                stop_event=asyncio.Event(),
+            )
+            async for _ in bridge.stream(req):
+                pass
+
+        asyncio.run(run())
+
+        assert seen_primary == [
+            ("/v1/chat/completions", "Bearer exact-origin-only-secret"),
+            ("/v1-evil/chat/completions", "Bearer sc-mem-placeholder-token"),
+        ]
+        assert seen_other == [
+            ("/v1/chat/completions", "Bearer sc-mem-placeholder-token"),
+        ]
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+        srv2.shutdown()
+        srv2.server_close()

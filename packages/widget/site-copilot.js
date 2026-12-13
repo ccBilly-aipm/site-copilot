@@ -1151,6 +1151,7 @@ export class SiteCopilotElement extends HTMLElement {
     const controller = new AbortController();
     let streamError = "";
     let completed = false;
+    let doneStopReason = "";
     try {
       const response = await fetch(
         `${this.endpoint}/conversations/${encodeURIComponent(this._activeId)}/confirm`,
@@ -1188,6 +1189,7 @@ export class SiteCopilotElement extends HTMLElement {
             streamError = data.message || "Confirmation failed";
           } else if (event === "done") {
             completed = true;
+            doneStopReason = String(data.stop_reason ?? data.stopReason ?? "");
             if (data.trace) assistant.trace = data.trace;
           }
         },
@@ -1196,6 +1198,12 @@ export class SiteCopilotElement extends HTMLElement {
       if (streamError) throw new Error(streamError);
       if (!completed) {
         throw new Error("Confirmation stream interrupted before completion; status unknown.");
+      }
+      const expectedStopReason = approve ? "confirmed" : "cancelled";
+      if (doneStopReason !== expectedStopReason) {
+        throw new Error(
+          `Confirmation status mismatch (expected ${expectedStopReason}, got ${doneStopReason || "unknown"}).`
+        );
       }
       cardItem._state = "resolved";
       cardItem._resolved = approve ? "approved" : "rejected";
@@ -1209,7 +1217,7 @@ export class SiteCopilotElement extends HTMLElement {
       this._statusText = "";
       this._setBusy(false);
       this._renderMessages();
-      if (completed && !assistant.failed) void this._loadPredictions();
+      if (completed && cardItem._state === "resolved" && !assistant.failed) void this._loadPredictions();
     }
   }
 

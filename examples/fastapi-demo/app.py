@@ -111,16 +111,18 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
     def handle_submit_feedback(args: dict[str, Any], ctx: ToolCallContext) -> dict[str, Any]:
         raw_route = str(args.get("route") or "/").strip()
         safe_route = raw_route if is_safe_in_site_route(raw_route) else "/"
+        # Decouple public display name from session credentials / principal_id (P2-09).
+        display_author = "Demo Viewer" if "viewer" in ctx.principal.roles else "Demo Member"
         entry = {
             "id": f"fb-{1001 + len(feedback_items)}",
             "category": str(args["category"]),
             "message": str(args["message"]),
             "route": safe_route,
-            "author": ctx.principal.id,
+            "author": display_author,
             "created_at": time.time(),
         }
         feedback_items.append(entry)
-        return {"saved": True, "entry": entry, "total_feedback": len(feedback_items)}
+        return {"saved": True, "id": entry["id"], "total_feedback": len(feedback_items)}
 
     tool_bridge.register(
         specs_by_name["get_page_metrics"],
@@ -134,10 +136,12 @@ def create_demo_app(*, bridge: AgentBridge | None = None) -> FastAPI:
     )
 
     def resolve_demo_principal(request: Request) -> Principal:
-        # Local single-user demo ONLY: separates anonymous browser contexts by cookie when present,
-        # and allows X-Demo-Role for local role testing. Never use header-driven roles in production.
+        # Local single-user demo ONLY: separates anonymous browser contexts via HttpOnly cookie.
+        # Requests without a valid cookie get an ephemeral one-shot principal ID so two cookie-less
+        # clients can never share or read each other's conversations.
         raw_sid = request.cookies.get(_DEMO_COOKIE_NAME, "").strip()
-        sid = raw_sid if raw_sid and len(raw_sid) <= 48 and raw_sid.isalnum() else "local"
+        has_valid_cookie = bool(raw_sid and 12 <= len(raw_sid) <= 48 and raw_sid.isalnum())
+        sid = raw_sid if has_valid_cookie else f"ephemeral-{secrets.token_hex(8)}"
         role = request.headers.get("x-demo-role", "member").strip().lower()
         if role == "viewer":
             return Principal(

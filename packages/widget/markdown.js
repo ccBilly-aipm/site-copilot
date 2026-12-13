@@ -13,13 +13,15 @@ export function parseSafeHttpUrl(raw) {
   return null;
 }
 
-const SAFE_IN_SITE_ROUTE_RE = /^(\/|#\/)(?:[^/\\\x00-\x1f\x7f][^\\\x00-\x1f\x7f]*)?$/;
+const SAFE_IN_SITE_ROUTE_RE =
+  /^(\/|#\/)(?:[^\s/\\\x00-\x1f\x7f](?:[^\\\x00-\x1f\x7f]*[^\s\\\x00-\x1f\x7f])?)?$/;
 
 export function isSafeInSiteRoute(route) {
   if (typeof route !== "string") return false;
-  const trimmed = route.trim();
-  if (!trimmed || trimmed.length > 512) return false;
-  return SAFE_IN_SITE_ROUTE_RE.test(trimmed);
+  // Count Unicode code points (matching JSON Schema maxLength & Python len()) instead of UTF-16 units.
+  const codePointLength = Array.from(route).length;
+  if (codePointLength < 1 || codePointLength > 512) return false;
+  return SAFE_IN_SITE_ROUTE_RE.test(route);
 }
 
 function renderInline(text, target, doc) {

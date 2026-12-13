@@ -398,26 +398,28 @@ def mount_site_copilot(
                     return
 
                 yield _sse("meta", {"conversation_id": conversation_id, "turn_id": turn_id})
-                spec, result = await tool_bridge.execute_confirmed(
+                spec, _result = await tool_bridge.execute_confirmed(
                     token, principal=principal, conversation_id=conversation_id
                 )
                 yield _sse(
                     "tool",
                     {"name": spec.name, "label": spec.display_label, "status": "done"},
                 )
-                msg = f"Confirmed and executed **{spec.display_label}**.\n\n```json\n{result.output_text}\n```"
-                yield _sse("delta", {"text": msg})
+                # Persist and stream only a safe server-generated summary — NEVER serialize raw
+                # tool JSON, sensitive parameters, tokens, or principal IDs into conversation history.
+                safe_summary = f"Confirmed and completed: {spec.display_label}."
+                yield _sse("delta", {"text": safe_summary})
                 conv_store.append_message(
                     principal.id,
                     conversation_id,
                     {
                         "role": "assistant",
-                        "content": msg,
+                        "content": safe_summary,
                         "tools": [{"name": spec.name, "label": spec.display_label, "status": "done"}],
                         "timestamp": time.time(),
                     },
                 )
-                yield _sse("done", {"text": msg, "stop_reason": "confirmed"})
+                yield _sse("done", {"text": safe_summary, "stop_reason": "confirmed"})
             except Exception as exc:
                 code, safe_msg = redact_error(exc)
                 yield _sse("error", {"code": code, "message": safe_msg})

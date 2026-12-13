@@ -149,7 +149,12 @@
               "properties": {
                 "type": { "const": "link" },
                 "label": { "type": "string", "minLength": 1 },
-                "route": { "type": "string", "pattern": "^(/|#/)(?:[^/\\\\\\u0000-\\u001f\\u007f][^\\\\\\u0000-\\u001f\\u007f]*)?$" }
+                "route": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^(/|#/)(?:[^\\s/\\\\\\u0000-\\u001f\\u007f](?:[^\\\\\\u0000-\\u001f\\u007f]*[^\\s\\\\\\u0000-\\u001f\\u007f])?)?$"
+            }
               }
             },
             {
@@ -169,7 +174,12 @@
                     "required": ["label", "route"],
                     "properties": {
                       "label": { "type": "string", "minLength": 1 },
-                      "route": { "type": "string", "pattern": "^(/|#/)(?:[^/\\\\\\u0000-\\u001f\\u007f][^\\\\\\u0000-\\u001f\\u007f]*)?$" }
+                      "route": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^(/|#/)(?:[^\\s/\\\\\\u0000-\\u001f\\u007f](?:[^\\\\\\u0000-\\u001f\\u007f]*[^\\s\\\\\\u0000-\\u001f\\u007f])?)?$"
+            }
                     }
                   }
                 }

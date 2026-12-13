@@ -150,6 +150,7 @@ class OpenAICompatibleBridge(AgentBridge):
         tool_call_acc: dict[int, dict[str, Any]] = {}
         saw_done = False
         finish_reason: str | None = None
+        current_event = "message"
 
         request = client.build_request("POST", url, headers=self._headers(), json=payload)
         response: httpx.Response | None = None
@@ -171,7 +172,13 @@ class OpenAICompatibleBridge(AgentBridge):
                 if stopped:
                     yield ("stopped", None)
                     return
-                if not line or line.startswith(":"):
+                if not line:
+                    current_event = "message"
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip().lower() or "message"
                     continue
                 if not line.startswith("data:"):
                     # Some OpenAI-compatible gateways return raw JSON error body with HTTP 200
@@ -184,6 +191,9 @@ class OpenAICompatibleBridge(AgentBridge):
                         if isinstance(obj, dict) and obj.get("error"):
                             raise BridgeUnavailableError("Upstream returned inline error payload")
                     continue
+
+                if current_event == "error":
+                    raise BridgeUnavailableError("Upstream emitted explicit SSE error event")
 
                 raw = line[5:].strip()
                 if raw == "[DONE]":
@@ -210,15 +220,22 @@ class OpenAICompatibleBridge(AgentBridge):
                     idx = int(tc.get("index", 0))
                     slot = tool_call_acc.setdefault(
                         idx,
-                        {"id": tc.get("id") or f"call_{idx}", "name": "", "arguments": ""},
+                        {
+                            "id": tc.get("id") or f"call_{idx}",
+                            "name": "",
+                            "arguments": "",
+                            "has_arguments": False,
+                        },
                     )
                     if tc.get("id"):
                         slot["id"] = tc["id"]
                     fn = tc.get("function") or {}
                     if fn.get("name"):
                         slot["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        slot["arguments"] += fn["arguments"]
+                    arg_chunk = fn.get("arguments")
+                    if isinstance(arg_chunk, str) and arg_chunk != "":
+                        slot["has_arguments"] = True
+                        slot["arguments"] += arg_chunk
         except httpx.TimeoutException as exc:
             raise BridgeTimeoutError("Upstream request timed out") from exc
         except httpx.HTTPError as exc:
@@ -234,6 +251,9 @@ class OpenAICompatibleBridge(AgentBridge):
         # Strict stream-termination check: reject truncated EOF without [DONE] or valid finish_reason
         if not saw_done and finish_reason not in _VALID_FINISH_REASONS:
             raise BridgeUnavailableError("Upstream stream ended prematurely without completion marker")
+
+        if finish_reason:
+            yield ("finish_reason", finish_reason)
 
         if tool_call_acc:
             ordered = [tool_call_acc[k] for k in sorted(tool_call_acc)]
@@ -267,6 +287,7 @@ class OpenAICompatibleBridge(AgentBridge):
 
                     pending_calls: list[dict[str, Any]] = []
                     round_text = ""
+                    round_finish_reason: str | None = None
                     async for kind, value in self._stream_completion(client, payload, req.stop_event):
                         if kind == "stopped":
                             yield AgentEvent("stopped", {"reason": "user_aborted"})
@@ -275,6 +296,8 @@ class OpenAICompatibleBridge(AgentBridge):
                             round_text += value
                             accumulated_text += value
                             yield AgentEvent("delta", {"text": value})
+                        elif kind == "finish_reason":
+                            round_finish_reason = value
                         elif kind == "tool_calls":
                             pending_calls = value
 
@@ -287,7 +310,7 @@ class OpenAICompatibleBridge(AgentBridge):
                                 "text": accumulated_text,
                                 "model": model_id,
                                 "provider": self._provider,
-                                "stop_reason": "stop",
+                                "stop_reason": round_finish_reason or "stop",
                             },
                         )
                         return
@@ -313,18 +336,20 @@ class OpenAICompatibleBridge(AgentBridge):
                         spec = specs_by_name.get(tool_name)
                         label = spec.display_label if spec else tool_name
                         raw_args = tc.get("arguments")
-                        if raw_args is None or raw_args == "":
-                            args: dict[str, Any] = {}
-                        else:
-                            try:
-                                parsed_args = json.loads(raw_args)
-                            except ValueError as exc:
-                                yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
-                                raise ToolExecutionError("Invalid JSON tool arguments from model") from exc
-                            if not isinstance(parsed_args, dict):
-                                yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
-                                raise ToolExecutionError("Non-object tool arguments from model")
-                            args = parsed_args
+                        # Explicitly require a valid JSON object string (e.g. "{}" or '{"k":"v"}').
+                        # Missing or empty "" arguments are treated as an incomplete tool call, never {}.
+                        if not tc.get("has_arguments") or not isinstance(raw_args, str) or not raw_args.strip():
+                            yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
+                            raise ToolExecutionError("Model omitted or sent empty tool arguments")
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError as exc:
+                            yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
+                            raise ToolExecutionError("Invalid JSON tool arguments from model") from exc
+                        if not isinstance(parsed_args, dict):
+                            yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "error"})
+                            raise ToolExecutionError("Non-object tool arguments from model")
+                        args = parsed_args
 
                         yield AgentEvent("tool", {"name": tool_name, "label": label, "status": "running"})
                         result = await req.tool_bridge.invoke(

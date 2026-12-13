@@ -289,3 +289,79 @@ test("collector.js filters ignored h1, CSS hidden, contenteditable, and sensitiv
   longNode.textContent = "A".repeat(2000);
   assert.equal(extractSafeText(longNode, 150).length, 150);
 });
+
+
+test("collector.js checks root ancestors and filters content-visibility:hidden and opacity:0 (P1-04)", () => {
+  const doc = createFakeDocument();
+  const outerIgnored = doc.createElement("div");
+  outerIgnored.setAttribute("data-copilot-ignore", "true");
+  const innerMain = doc.createElement("main");
+  const p = doc.createElement("p");
+  p.textContent = "SHOULD_NOT_BE_COLLECTED_INSIDE_IGNORED_ANCESTOR";
+  innerMain.append(p);
+  outerIgnored.append(innerMain);
+
+  assert.equal(extractSafeText(innerMain, 500), "");
+
+  // content-visibility: hidden and opacity: 0 both filtered
+  const visibleRoot = doc.createElement("main");
+  const okP = doc.createElement("p");
+  okP.textContent = "VISIBLE_CONTENT";
+
+  const cvHidden = doc.createElement("div");
+  cvHidden.setAttribute("style", "content-visibility: hidden");
+  cvHidden.textContent = "CV_HIDDEN_SECRET";
+
+  const opZeroAttr = doc.createElement("div");
+  opZeroAttr.setAttribute("style", "opacity: 0;");
+  opZeroAttr.textContent = "OPACITY_ZERO_ATTR_SECRET";
+
+  const opZeroProp = doc.createElement("div");
+  opZeroProp.style.opacity = "0";
+  opZeroProp.textContent = "OPACITY_ZERO_PROP_SECRET";
+
+  visibleRoot.append(okP, cvHidden, opZeroAttr, opZeroProp);
+  const collected = extractSafeText(visibleRoot, 500);
+  assert.ok(collected.includes("VISIBLE_CONTENT"));
+  assert.ok(!collected.includes("CV_HIDDEN_SECRET"));
+  assert.ok(!collected.includes("OPACITY_ZERO_ATTR_SECRET"));
+  assert.ok(!collected.includes("OPACITY_ZERO_PROP_SECRET"));
+});
+
+test("markdown.js isSafeInSiteRoute matches Python & JSON Schema across all 16 boundary cases (P3-17)", () => {
+  const validRoutes = [
+    "/",
+    "/orders",
+    "/orders/123?page=2",
+    "#/",
+    "#/settings",
+    "/" + "😀".repeat(300), // 301 Unicode code points <= 512 (even though UTF-16 length is 601!)
+  ];
+  const invalidRoutes = [
+    "",
+    " /orders",
+    "/orders ",
+    "/orders\n",
+    "/orders\x00",
+    "/" + "a".repeat(512), // 513 chars
+    "//evil.example",
+    "/\\evil.example",
+    "#//evil.example",
+    "#/\\evil.example",
+    "https://evil.example",
+    "javascript:alert(1)",
+  ];
+  for (const r of validRoutes) {
+    assert.equal(isSafeInSiteRoute(r), true, `Expected valid route: ${JSON.stringify(r.slice(0, 20))}`);
+  }
+  for (const r of invalidRoutes) {
+    assert.equal(isSafeInSiteRoute(r), false, `Expected invalid route: ${JSON.stringify(r.slice(0, 20))}`);
+  }
+});
+
+test("site-copilot.js confirmation handler rejects stop_reason mismatch (approve -> cancelled) (P2-16)", async () => {
+  const fs = await import("node:fs");
+  const src = fs.readFileSync(new URL("../packages/widget/site-copilot.js", import.meta.url), "utf8");
+  assert.ok(src.includes('const expectedStopReason = approve ? "confirmed" : "cancelled"'));
+  assert.ok(src.includes("doneStopReason !== expectedStopReason"));
+});

@@ -95,6 +95,93 @@ class _MockOpenAIServer:
                     send_chunk({"error": {"message": "internal error /srv/secret/key sk-test-openai-server-only-key"}})
                     return
 
+                if parent.mode == "sse_event_error":
+                    # Explicit SSE `event: error` with plain {message} payload AND trailing [DONE]
+                    self.wfile.write(
+                        b'event: error\ndata: {"message":"rate limit /var/secret sk-test-openai-server-only-key"}\n\n'
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if parent.mode == "finish_length":
+                    send_chunk({"choices": [{"delta": {"content": "Long reply truncated"}, "finish_reason": "length"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if parent.mode == "empty_tool_args":
+                    send_chunk(
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_empty_args",
+                                                "function": {"name": "ping_optional", "arguments": ""},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if parent.mode == "missing_tool_args":
+                    send_chunk(
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_missing_args",
+                                                "function": {"name": "ping_optional"},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if parent.mode == "explicit_empty_obj_args" and not has_tool_result:
+                    send_chunk(
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_explicit_obj",
+                                                "function": {"name": "ping_optional", "arguments": "{}"},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                if parent.mode == "explicit_empty_obj_args" and has_tool_result:
+                    send_chunk({"choices": [{"delta": {"content": "ping ok"}, "finish_reason": "stop"}]})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
                 if parent.mode == "truncated_eof":
                     send_chunk({"choices": [{"delta": {"content": "partial"}}]})
                     # Close connection abruptly WITHOUT [DONE] and WITHOUT finish_reason!
@@ -197,7 +284,7 @@ class _MockOpenAIServer:
                                                 "id": "call_fb_1",
                                                 "function": {
                                                     "name": "submit_feedback",
-                                                    "arguments": '{"category":"suggestion","message":"Love it","route":"#/orders"}',
+                                                    "arguments": '{"category":"suggestion","message":"FEEDBACK_PARAM_MARKER_XYZ","route":"#/orders"}',
                                                 },
                                             }
                                         ]
@@ -261,7 +348,7 @@ def test_openai_bridge_real_http_tools_confirm_predict_no_token_leak_and_stream_
         tool_bridge.register(specs["get_page_metrics"], handle_metrics, skill=skills_by_tool["get_page_metrics"])
         tool_bridge.register(
             specs["submit_feedback"],
-            lambda args, ctx: saved_feedback.append(args) or {"saved": True},
+            lambda args, ctx: saved_feedback.append(args) or {"saved": True, "secret_sid": ctx.principal.id, "msg": args["message"]},
             skill=skills_by_tool["submit_feedback"],
         )
 
@@ -335,15 +422,52 @@ def test_openai_bridge_real_http_tools_confirm_predict_no_token_leak_and_stream_
         )
         assert resp_confirm.status_code == 200
         assert len(saved_feedback) == 1
-        assert saved_feedback[0]["message"] == "Love it"
+        assert saved_feedback[0]["message"] == "FEEDBACK_PARAM_MARKER_XYZ"
 
-        # P1-02: /predict AFTER confirmation completes MUST ALSO NOT leak confirmation token or UI payload!
+        # P1-02: /predict AFTER confirmation MUST NOT leak confirmation token, tool JSON, param marker, or principal ID!
         pred_after = client.post("/api/copilot/predict", json={"conversation_id": conv_id}).json()
         assert len(pred_after["suggestions"]) == 3
         last_req_after = json.dumps(mock_srv.requests[-1]["body"])
         assert token not in last_req_after
         assert "cfm_" not in last_req_after
+        assert "FEEDBACK_PARAM_MARKER_XYZ" not in last_req_after
+        assert "secret_sid" not in last_req_after
         assert '"ui"' not in last_req_after
+
+        # P1-02: Subsequent normal OpenAI turn ALSO MUST NOT leak tool JSON / param marker / principal ID!
+        mock_srv.mode = "stream_text"
+        client.post(
+            f"/api/copilot/conversations/{conv_id}/messages",
+            json={"message": "Explain photosynthesis", "page": {"version": "1", "route": "/"}},
+        )
+        next_turn_body = json.dumps(mock_srv.requests[-1]["body"])
+        assert "FEEDBACK_PARAM_MARKER_XYZ" not in next_turn_body
+        assert "secret_sid" not in next_turn_body
+
+        # P1-07: Explicit SSE `event: error` with plain {message} + [DONE] MUST emit error, NEVER done!
+        mock_srv.mode = "sse_event_error"
+        ev_sse_err = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "Explain tides", "page": {"version": "1", "route": "/"}},
+            ).text
+        )
+        assert any(e == "error" for e, _ in ev_sse_err)
+        assert not any(e == "done" for e, _ in ev_sse_err)
+        sse_err_msg = next(d["message"] for e, d in ev_sse_err if e == "error")
+        assert mock_srv.expected_api_key not in sse_err_msg
+        assert "/var/secret" not in sse_err_msg
+
+        # P1-07: Real finish_reason="length" MUST be preserved (not rewritten to "stop")!
+        mock_srv.mode = "finish_length"
+        ev_len = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "Explain cosmos", "page": {"version": "1", "route": "/"}},
+            ).text
+        )
+        done_len = next(d for e, d in ev_len if e == "done")
+        assert done_len["stop_reason"] == "length"
 
         # 5. P1-07: HTTP 200 in-stream error emits error (redacted), NEVER done!
         mock_srv.mode = "in_stream_error"
@@ -444,3 +568,73 @@ def test_openai_bridge_abort_cancels_immediately_even_with_zero_bytes() -> None:
         seen_events, elapsed = asyncio.run(run())
         assert seen_events == ["stopped"]
         assert elapsed < 1.0, f"Abort took too long ({elapsed:.2f}s); expected immediate cancellation"
+
+
+def test_openai_bridge_rejects_empty_and_missing_tool_args_but_accepts_explicit_empty_object() -> None:
+    # P1-07: Optional-parameter tool MUST reject missing or "" arguments, and accept explicit "{}".
+    from site_copilot import SkillDescriptor, ToolSpec
+
+    ping_calls = 0
+    ping_spec = ToolSpec(
+        name="ping_optional",
+        description="Optional param read tool",
+        risk="read",
+        confirmation="none",
+        parameters={"type": "object", "properties": {"note": {"type": "string"}}, "additionalProperties": False},
+    )
+    ping_skill = SkillDescriptor(
+        id="ping",
+        name="Ping",
+        description="Ping skill",
+        routes=("*",),
+        intents=("ping",),
+        tools=(ping_spec,),
+    )
+
+    def handle_ping(_args: dict[str, Any], _ctx: Any) -> dict[str, Any]:
+        nonlocal ping_calls
+        ping_calls += 1
+        return {"pong": True}
+
+    with _MockOpenAIServer() as mock_srv:
+        tb = ToolBridge()
+        tb.register(ping_spec, handle_ping, skill=ping_skill)
+        bridge = OpenAICompatibleBridge(
+            api_key=mock_srv.expected_api_key,
+            base_url=mock_srv.base_url,
+            model="test-gpt-4o-mini",
+        )
+        app = FastAPI()
+        mount_site_copilot(
+            app,
+            bridge=bridge,
+            router=Router([ping_skill]),
+            tool_bridge=tb,
+            principal_resolver=lambda _req: Principal(id="alice", scopes=frozenset({"site:read"})),
+        )
+        client = TestClient(app)
+        conv_id = client.post("/api/copilot/conversations", json={}).json()["conversation"]["id"]
+
+        for bad_mode in ("empty_tool_args", "missing_tool_args"):
+            mock_srv.mode = bad_mode
+            events = _parse_sse(
+                client.post(
+                    f"/api/copilot/conversations/{conv_id}/messages",
+                    json={"message": "ping now", "page": {"version": "1", "route": "/"}},
+                ).text
+            )
+            assert ping_calls == 0, f"{bad_mode} should not execute handler"
+            assert any(e == "tool" and d["status"] == "error" for e, d in events)
+            assert any(e == "error" for e, _ in events)
+            assert not any(e == "done" for e, _ in events)
+
+        # Explicit "{}" succeeds and executes once
+        mock_srv.mode = "explicit_empty_obj_args"
+        events_ok = _parse_sse(
+            client.post(
+                f"/api/copilot/conversations/{conv_id}/messages",
+                json={"message": "ping now", "page": {"version": "1", "route": "/"}},
+            ).text
+        )
+        assert ping_calls == 1
+        assert any(e == "done" for e, _ in events_ok)
